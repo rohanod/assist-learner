@@ -160,6 +160,10 @@ def describe(hass: HomeAssistant, intent_type: str, slots: dict[str, Any], ids: 
         verb = _VERBS.get((domain, intent_type)) or {
             "HassTurnOn": "Turn on",
             "HassTurnOff": "Turn off",
+            "HassMediaUnpause": "Resume",
+            "HassMediaPause": "Pause",
+            "HassMediaNext": "Skip to the next track on",
+            "HassMediaPrevious": "Go to the previous track on",
         }.get(intent_type)
         if verb is None:
             words = re.sub(r"^Hass|^AssistLearner", "", intent_type)

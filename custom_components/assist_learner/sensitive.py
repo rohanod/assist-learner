@@ -152,41 +152,55 @@ def _raw_config(hass: HomeAssistant, entity_id: str) -> Any:
     return getattr(entity, "raw_config", None)
 
 
-def _mentions(node: Any, wanted: re.Pattern[str]) -> bool:
-    """Whether a trigger refers to an entity, also inside a template."""
+def _mentions(node: Any, entity_id: str, places: dict[str, set[str]], key: str = "") -> bool:
+    """Whether a trigger refers to an entity, also inside a template.
+
+    Rooms, devices and labels only count where a trigger names one. A room's id is an
+    ordinary word, which also turns up in things like the topic of a wall switch.
+    """
     if isinstance(node, Mapping):
-        return any(_mentions(value, wanted) for value in node.values())
+        return any(_mentions(value, entity_id, places, str(k)) for k, value in node.items())
     if isinstance(node, (list, tuple)):
-        return any(_mentions(value, wanted) for value in node)
-    return bool(wanted.search(str(getattr(node, "template", node)).lower()))
+        return any(_mentions(value, entity_id, places, key) for value in node)
+    text = str(getattr(node, "template", node)).lower()
+    if key in places:
+        return text in places[key]
+    return bool(re.search(rf"(?<!\w){re.escape(entity_id)}(?!\w)", text))
 
 
-def _ways_to_mention(hass: HomeAssistant, entity_id: str) -> re.Pattern[str]:
-    """Match an entity's id, and the device, room or label a trigger may use instead."""
-    names = {entity_id}
+def _places(hass: HomeAssistant, entity_id: str) -> dict[str, set[str]]:
+    """The other ways a trigger can name an entity, by the key they are written under."""
+    ids: dict[str, set[str]] = {
+        "entity_id": {entity_id}, "device_id": set(), "area_id": set(), "floor_id": set(),
+        "label_id": set(),
+    }
     if entry := er.async_get(hass).async_get(entity_id):
-        names |= {entry.id, *entry.labels}
+        ids["entity_id"].add(entry.id)
+        ids["label_id"] |= entry.labels
         area_id = entry.area_id
         if entry.device_id and (device := dr.async_get(hass).async_get(entry.device_id)):
-            names |= {device.id, *device.labels}
+            ids["device_id"].add(device.id)
+            ids["label_id"] |= device.labels
             area_id = area_id or dr.async_get_effective_area_id(hass, device)
         if area_id and (area := ar.async_get(hass).async_get_area(area_id)):
-            names |= {area.id, *area.labels, *([area.floor_id] if area.floor_id else [])}
-    options = "|".join(re.escape(name.lower()) for name in names)
-    return re.compile(rf"(?<!\w)(?:{options})(?!\w)")
+            ids["area_id"].add(area.id)
+            ids["label_id"] |= area.labels
+            if area.floor_id:
+                ids["floor_id"].add(area.floor_id)
+    return {key: {value.lower() for value in values} for key, values in ids.items()}
 
 
 def _triggered_reason(
     hass: HomeAssistant, entity_id: str, extra: frozenset[str], seen: set[str]
 ) -> str | None:
     """Follow an entity into the automations it can start."""
-    wanted = _ways_to_mention(hass, entity_id)
+    places = _places(hass, entity_id)
     for state in hass.states.async_all("automation"):
         config = _raw_config(hass, state.entity_id)
         if not isinstance(config, Mapping) or state.state == "off":
             continue
         triggers = config.get("triggers", config.get("trigger"))
-        if not _mentions(triggers, wanted):
+        if not _mentions(triggers, entity_id, places):
             continue
         if reason := _entity_reason(hass, state.entity_id, extra, seen):
             return f"it can start {state.entity_id}, and {reason}"

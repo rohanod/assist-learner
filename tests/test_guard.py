@@ -519,3 +519,25 @@ async def test_new_request_instead_of_answering_the_ai(home: Home) -> None:  # n
     await home.say("turn off the piano lamp")
     assert home.ai.calls == calls
     assert len(home.house.turn_off_calls) == 1
+
+
+async def test_room_name_in_a_topic_is_not_a_trigger(home: Home) -> None:  # noqa: F811
+    """A wall switch called after the room has nothing to do with the room's devices."""
+    kitchen = home.house.kitchen.id
+    unlock = [{"action": "lock.unlock", "target": LOCK}]
+
+    async def why(trigger: dict) -> str | None:
+        with patch(
+            "custom_components.assist_learner.sensitive._raw_config",
+            return_value={"triggers": [trigger], "actions": unlock},
+        ):
+            return sensitive_reason(home.hass, "light.piano_lamp")
+
+    home.hass.states.async_set("automation.wall_switch", "on")
+    assert not await why({"trigger": "mqtt", "topic": f"zigbee2mqtt/{kitchen} Switch"})
+    assert not await why({"trigger": "event", "event_type": kitchen})
+    assert await why({"trigger": "light.turned_on", "target": {"area_id": kitchen}})
+    assert await why({"trigger": "state", "entity_id": ["light.piano_lamp"]})
+    assert await why(
+        {"trigger": "template", "value_template": "{{ is_state('light.piano_lamp', 'on') }}"}
+    )

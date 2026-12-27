@@ -57,7 +57,7 @@ def _run_turn(capture: ChatLogCapture, chat_log: ChatLog, text: str, created: bo
             agent_id="agent",
             tool_call_id=tool.id,
             tool_name=tool.tool_name,
-            tool_result={"response_type": "action_done", "data": {"success": [], "failed": []}},
+            result=llm.ToolResult(data={"response_type": "action_done", "data": {"success": [], "failed": []}}),
         )
         chat_log.content.append(result)
         capture.handle_event(CONV, "content_added", {"content": result.as_dict()})

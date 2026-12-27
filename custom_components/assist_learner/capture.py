@@ -81,7 +81,13 @@ class ChatLogCapture:
 
         if event_type == EVENT_CREATED:
             self._turn_counts[conversation_id] = 0
-            return
+            # Since 2026.12 a new log already holds its first user message, and no
+            # content_added event follows for it.
+            content = (data.get("chat_log") or {}).get("content") or []
+            if not content or content[-1].get("role") != "user":
+                return
+            event_type = EVENT_CONTENT_ADDED
+            data = {"content": content[-1]}
         if event_type == EVENT_DELETED:
             self._finalize(conversation_id)
             self._turn_counts.pop(conversation_id, None)

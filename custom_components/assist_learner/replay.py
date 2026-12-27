@@ -23,6 +23,7 @@ from .const import (
     REPLAY_SLOT,
     STATUS_APPROVED,
 )
+from .context_adapter import tool_result_dict
 from .denylist import blocked_entities
 from .learner import Learner
 
@@ -154,7 +155,7 @@ class ReplayIntentHandler(intent.IntentHandler):
         failed = False
         for call in calls:
             try:
-                result = await api.async_call_tool(call)
+                result = tool_result_dict(await api.async_call_tool(call))
             except (HomeAssistantError, vol.Invalid) as err:
                 _LOGGER.debug("Replay %s call %s failed: %s", entry_id, call.tool_name, err)
                 failed = True

@@ -77,6 +77,24 @@ def _json_copy(value: Any) -> Any:
     return json.loads(json.dumps(value, default=str))
 
 
+def _tool_result_data(item: Any) -> dict[str, Any]:
+    """Return a tool result's data across the 2026.10 ToolResult change."""
+    result = getattr(item, "result", None)
+    if result is None:
+        return dict(item.tool_result or {})
+    return tool_result_dict(result)
+
+
+def tool_result_dict(result: Any) -> dict[str, Any]:
+    """Flatten an llm.ToolResult, or an older plain dict, to its data."""
+    if isinstance(result, dict):
+        return dict(result)
+    data = dict(result.data or {})
+    if result.error:
+        data.setdefault("error", "tool reported an error")
+    return data
+
+
 def _turn_context(hass: HomeAssistant, chat_log: Any) -> TurnContext | None:
     llm_api = getattr(chat_log, "llm_api", None)
     if llm_api is None:
@@ -147,7 +165,7 @@ def snapshot_turn(hass: HomeAssistant, chat_log: Any, user_text: str) -> TurnSna
             elif role == "tool_result":
                 snapshot.agent_ids.add(item.agent_id)
                 if (call := calls_by_id.get(str(item.tool_call_id))) is not None:
-                    call.result = _json_copy(dict(item.tool_result or {}))
+                    call.result = _json_copy(_tool_result_data(item))
             elif role == "user":
                 break
     except AttributeError as err:

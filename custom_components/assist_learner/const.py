@@ -5,7 +5,7 @@ from typing import Final
 
 DOMAIN: Final = "assist_learner"
 
-MIN_HA_VERSION: Final = "2026.9.0"
+MIN_HA_VERSION: Final = "2026.10.0"
 
 CONF_THRESHOLD: Final = "threshold"
 CONF_EXTRA_DENYLIST: Final = "extra_denylist"

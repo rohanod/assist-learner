@@ -1,11 +1,53 @@
 # Helpmeet: Assist Learner
 
-Turn the commands your LLM conversation agent keeps handling into reviewed, local Assist sentences, so they run instantly without the LLM.
+A fork of [Helpmeeters/assist-learner](https://github.com/Helpmeeters/assist-learner) that adds a complete local-first Assist agent. A command that needs AI once can run without it next time.
 
-**Before:** "It's too dark in here" goes to your LLM every time. That takes a few seconds, and costs money if it's a cloud model.
-**After:** once you've said it a couple of times and approved it, Home Assistant's own local matcher handles it immediately, in whichever room you say it.
+> **You:** Make the reading lamp warmer.
+> **Assist:** Did you mean the bedside lamp?
+> **You:** No, the piano lamp.
+> **Assist:** Made Piano Lamp warmer. Should I save “reading lamp” as another name for it?
+> **You:** Yes.
+> **Assist:** Saved “reading lamp”. Should I remember “make any light warmer” and “make any light cooler”, so it works without AI?
 
-Assist Learner writes one file, `config/custom_sentences/<language>/assist_learner.yaml`. That file is plain Home Assistant custom-sentence YAML, so it keeps working even if you uninstall the integration.
+## Local-first Assist
+
+The integration adds the conversation agent **Local-first Assist**. For each request it:
+
+1. Uses the answer, if it just asked you something. Questions belong to one user, conversation and speaker, and expire after two minutes.
+2. Tries your sentence triggers, saved commands and Home Assistant's built-in sentences.
+3. Asks “Did you mean …?” when only the name is slightly off. This works without AI.
+4. Asks your AI agent, once. It never retries, and never acts on a device you didn't name without asking first.
+5. Offers to remember what worked. Nothing is saved without a yes, and names and commands are asked about separately.
+
+Saved commands are Home Assistant sentences in `config/custom_sentences/<language>/assist_learner.yaml`. Names are normal entity aliases. A saved command covers as much as it safely can, such as every light, both directions, or any number. Before it is kept, the original wording is checked against Home Assistant itself, and it is narrowed or dropped if it doesn't resolve to the same devices. Sentences you wrote yourself always win.
+
+“Warmer”, “cooler”, “brighter” and “dimmer” are worked out from each light's current state, within its limits.
+
+### Set up
+
+1. Add the integration, open its options, and choose the AI agent and the phones that may approve sensitive actions.
+2. In **Settings > Voice assistants**, create an assistant with **Local-first Assist** as its conversation agent. Leave **Prefer handling commands locally** off, because the agent does that itself.
+
+### Sensitive actions
+
+Locks, alarm panels, cameras, sirens, valves, water heaters, and garage doors, gates and doors only run after someone taps **Approve** on a chosen phone or its mirrored watch notification within 30 seconds. So do switches, scripts, scenes, groups, helpers, template entities and automations that lead to one of these, or whose actions can't be read. The phone shows the exact action and device. Voice can cancel a request but never approve one.
+
+This holds for every Assist pipeline, AI agent, sentence trigger and custom intent, not only for Local-first Assist. While the integration is loading or has failed to load, these actions are refused. Sensitive actions are never learned.
+
+What it can't cover:
+
+- Dashboards, the app, and automations that aren't started by Assist. They keep their own rules.
+- The first moments of a Home Assistant start, before this integration is set up.
+- A helper that starts a sensitive automation through a chain it can't follow. Add such entities to **Other entities that need approval**.
+- “Requires an unlocked phone” isn't the same as a fresh Face ID check. The Companion app decides that.
+
+### Learned commands panel
+
+Administrators get a **Learned commands** entry in the sidebar. Search, filter, sort and group commands, change many at once, edit patterns, and turn commands or names off. **Activity** shows how requests were handled and how often AI was needed. **Try a sentence** shows what would happen without doing it.
+
+## Learning from other agents
+
+Pipelines that use another AI agent directly still work as in the original project: repeated commands are proposed for review in Repairs. The rest of this page describes that.
 
 <img src="https://raw.githubusercontent.com/Helpmeeters/assist-learner/main/docs/images/repairs-list.png" alt="Settings > Repairs showing &quot;2 learned commands to review&quot; from Helpmeet: Assist Learner" width="650">
 
@@ -28,14 +70,14 @@ Room-relative commands stay room-relative. If you said "it's too dark in here" t
 
 - Commands that read state or answer questions ("what's the temperature?"), or that used any read tool.
 - Follow-ups and corrections ("no, the other one"), clarifying questions, and commands that partly failed.
-- Anything in a domain you've chosen to block in the options (for example `lock`, `alarm_control_panel`, `valve`, or `cover`). Nothing is blocked by default.
+- Anything sensitive (see above), and anything in a domain you've chosen to block in the options.
 - Utterances with fewer than 3 words, stop phrases ("okay", "do it"), sentence-template characters, or numbers that don't map to a slot.
 
 Commands that can't be written as one ordinary sentence (several actions, or scripts) can still be learned if you turn on **Also learn multi-step commands and scripts** (see below).
 
 ## Requirements
 
-- Home Assistant **2026.9** or newer.
+- Home Assistant **2026.10** or newer. Tested with 2026.10.4 and 2026.12.3.
 - At least one LLM conversation agent.
 - An Assist pipeline that uses that agent with **Prefer handling commands locally** turned on. Without it, learned sentences are written but the LLM still answers first.
 
@@ -108,7 +150,7 @@ Commands with a spoken number (like "set it to 40 percent") aren't replayed yet.
 - **Dashboard card:** served by the integration at `/assist_learner/assist-learner-card.js`. It contains no utterances. The review list is fetched over an administrator-only websocket command.
 - **Files written:** only `config/custom_sentences/<language>/assist_learner.yaml`. Writes are atomic: a temp file is validated, then swapped in. Every sentence is parsed with hassil and must recognize its original utterance before it's included. The merged result is checked the same way the built-in agent loads it, so a bad entry can't break your other local commands.
 - **Hand edits:** you can edit the YAML. Assist Learner never rewrites an entry you've edited, and keeps any entries you add yourself.
-- **Stored data:** raw utterances, the actions taken, and the affected entity IDs are kept in `config/.storage/assist_learner`. Diagnostics downloads redact utterances and entity IDs. Debug logging, which is off by default, writes utterances, tool calls, and the agent's full system prompt to `home-assistant.log` unredacted.
+- **Stored data:** raw utterances, the actions taken, and the affected entity IDs are kept in `config/.storage/assist_learner`. The last 300 requests and 90 days of daily counts are kept there too, and can be cleared in the panel. Diagnostics downloads redact utterances and entity IDs. Debug logging, which is off by default, writes utterances, tool calls, and the agent's full system prompt to `home-assistant.log` unredacted.
 - **Internal APIs:** Home Assistant's public chat-log events don't include the tool-call arguments LLM agents send, or the request's language or device. Assist Learner reads them from the conversation integration's internal `current_chat_log` while the agent runs. All of that code is in `context_adapter.py` and checked against a minimum version. If a Home Assistant update changes it, capture pauses with a repair issue instead of guessing. CI runs against both Home Assistant stable and beta weekly.
 
 ## Debug logging

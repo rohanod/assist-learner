@@ -50,9 +50,9 @@ MAX_ASKS = 2
 _AI_PROMPT = (
     "When the user asks for an action, call the matching tool once and keep the answer to one "
     "short sentence. For warmer, cooler, brighter or dimmer always use "
-    f"{DOMAIN}__{INTENT_ADJUST_LIGHT} and never work out an absolute value. If you aren't sure "
-    "which device or room is meant, call the tool with your best guess and don't ask: the system "
-    "checks with the user before anything happens. If a tool says nothing was done, say so and "
+    f"{DOMAIN}__{INTENT_ADJUST_LIGHT} and never work out an absolute value. If the user names a "
+    "device or room you don't know, don't ask which one they mean. Call the tool with the most "
+    "similar one you do know: nothing happens until the system has checked it with the user. If a tool says nothing was done, say so and "
     "don't try another way."
 )
 
@@ -110,8 +110,9 @@ class LocalFirstAgent(ConversationEntity):
             "entry_type": "service",
         }
         self._pending: dict[_Key, Pending] = {}
-        # Conversations in which the AI asked something, so "yes" is meant for it.
-        self._ai_asked: dict[_Key, float] = {}
+        # Conversations in which the AI asked something: when that expires, and the
+        # request it asked about.
+        self._ai_asked: dict[_Key, tuple[float, Turn]] = {}
         # Not offered again until a restart. Nothing about a "no" is stored.
         self._declined: set[str] = set()
 
@@ -156,7 +157,8 @@ class LocalFirstAgent(ConversationEntity):
         reply, rest = parse_reply(user_input.text)
         # Taken out before it is used, so one answer can't count twice.
         pending = self._pending.pop(key, None)
-        ai_asked = self._ai_asked.pop(key, None) is not None
+        _, asked_about = self._ai_asked.pop(key, None) or (0, None)
+        ai_asked = asked_about is not None
         started = time.monotonic()
 
         if reply == CANCEL and (cancelled := self._learner.guard.async_cancel_approval()):
@@ -192,9 +194,16 @@ class LocalFirstAgent(ConversationEntity):
                     )
                 return self._say(turn, chat_log, "There's nothing waiting for an answer.")
 
-            if result := await self._async_local(key, turn, user_input, chat_log, started):
+            # "The piano lamp" answers the AI's question. On its own it would match a
+            # built-in sentence that turns the lamp on.
+            for_ai = ai_asked and not is_new_request(rest or turn.text)
+            if for_ai:
+                turn.text = user_input.text
+            elif result := await self._async_local(key, turn, user_input, chat_log, started):
                 return result
-            return await self._async_ai(key, turn, user_input, chat_log, started, ai_asked)
+            return await self._async_ai(
+                key, turn, user_input, chat_log, started, asked_about if for_ai else None
+            )
         finally:
             turn.closed = True
             current_turn.reset(token)
@@ -291,7 +300,7 @@ class LocalFirstAgent(ConversationEntity):
         user_input: ConversationInput,
         chat_log: ChatLog,
         started: float,
-        ai_asked: bool,
+        asked_about: Turn | None,
     ) -> ConversationResult:
         agent_id = self._learner.ai_agent
         state = self.hass.states.get(agent_id) if agent_id and "." in agent_id else None
@@ -345,7 +354,7 @@ class LocalFirstAgent(ConversationEntity):
         # What the guard decided counts, whatever the AI made of it.
         if turn.question is not None:
             self._log_ai(turn, started, ok=True, note="asked")
-            phrase = None if ai_asked else tg.spoken_name(turn.text)
+            phrase = None if asked_about else tg.spoken_name(turn.text)
             return self._ask_target(key, turn, chat_log, turn.question, phrase)
         if turn.notice:
             self._log_ai(turn, started, ok=False, note="approval")
@@ -357,12 +366,17 @@ class LocalFirstAgent(ConversationEntity):
         succeeded = not any(action.status != "done" for action in turn.actions)
         self._log_ai(turn, started, ok=succeeded)
         if result.continue_conversation or speech.rstrip().endswith(("?", "？")):
-            self._ai_asked[key] = time.monotonic() + PENDING_SECONDS
+            if turn.actions:
+                asked_about = turn  # It asks about something it just did.
+            self._ai_asked[key] = (time.monotonic() + PENDING_SECONDS, asked_about or turn)
             return self._finish(turn, chat_log, result.response, speech, more=True)
 
         offer = Offer()
-        if succeeded and turn.actions and not turn.sensitive and not ai_asked:
-            offer.rules = await self._async_new_rules(turn, turn.text)
+        if succeeded and turn.actions and not turn.sensitive:
+            if asked_about is None:
+                offer.rules = await self._async_new_rules(turn, turn.text)
+            elif not asked_about.actions:
+                offer = await self._async_offer_corrected(turn, asked_about.text)
         if not speech:
             if succeeded and turn.actions:
                 speech = "Done."
@@ -371,6 +385,37 @@ class LocalFirstAgent(ConversationEntity):
             else:
                 speech = "Sorry, I didn't do anything."
         return self._offer(key, turn, chat_log, speech, offer, result.response)
+
+    async def _async_offer_corrected(self, turn: Turn, original: str) -> Offer:
+        """Offer what can be learned after the user cleared up which device they meant."""
+        entities = {entity for action in turn.actions for entity in action.entities}
+        phrase = tg.spoken_name(original)
+        if len(entities) != 1 or len(turn.actions) != 1 or phrase is None:
+            return Offer()
+        entity_id = next(iter(entities))
+        offer = Offer()
+        if tg.is_mentioned(self.hass, entity_id, normalize_text(original)):
+            return offer
+        if self._can_offer_alias(entity_id, phrase):
+            offer.alias = (entity_id, phrase)
+        if not tg.is_generic(phrase):
+            wording = self._with_name(original, phrase, tg.entity_name(self.hass, entity_id))
+            offer.rules = await self._async_new_rules(turn, wording)
+        return offer
+
+    def _can_offer_alias(self, entity_id: str, phrase: str) -> bool:
+        return (
+            not sensitive_reason(self.hass, entity_id, self._learner.sensitive)
+            and f"alias:{entity_id}:{phrase}" not in self._declined
+            and alias_problem(self.hass, entity_id, phrase) is None
+        )
+
+    @staticmethod
+    def _with_name(text: str, phrase: str, name: str) -> str:
+        """The user's wording with the device's real name in place of what they called it."""
+        return re.sub(
+            rf"\b{re.escape(phrase)}\b", normalize_text(name), normalize_text(text), count=1
+        )
 
     def _offline(
         self, turn: Turn, chat_log: ChatLog, started: float, problem: str
@@ -557,18 +602,11 @@ class LocalFirstAgent(ConversationEntity):
         if done and not turn.sensitive and turn.actions:
             wording = original.text
             if clarify.entity_id and pending.phrase and not tg.is_generic(pending.phrase):
-                wording = re.sub(
-                    rf"\b{re.escape(pending.phrase)}\b",
-                    normalize_text(slots["name"]),
-                    normalize_text(original.text),
-                    count=1,
-                )
+                wording = self._with_name(original.text, pending.phrase, slots["name"])
             if (
                 clarify.entity_id
                 and pending.phrase
-                and not sensitive_reason(self.hass, clarify.entity_id, self._learner.sensitive)
-                and f"alias:{clarify.entity_id}:{pending.phrase}" not in self._declined
-                and alias_problem(self.hass, clarify.entity_id, pending.phrase) is None
+                and self._can_offer_alias(clarify.entity_id, pending.phrase)
             ):
                 offer.alias = (clarify.entity_id, pending.phrase)
             # A room that had to be asked for wasn't said, so there is no wording to learn.
@@ -770,4 +808,4 @@ class LocalFirstAgent(ConversationEntity):
     def _expire(self) -> None:
         now = time.monotonic()
         self._pending = {k: p for k, p in self._pending.items() if p.expires > now}
-        self._ai_asked = {k: t for k, t in self._ai_asked.items() if t > now}
+        self._ai_asked = {k: a for k, a in self._ai_asked.items() if a[0] > now}

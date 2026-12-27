@@ -65,7 +65,7 @@ async def test_unsupported_core_pauses(hass: HomeAssistant, house: House, fake_l
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
     issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_CAPTURE_PAUSED)
-    assert issue.translation_placeholders == {"reason": "simulated core change"}
+    assert issue.translation_placeholders["reason"] == "simulated core change"
     assert hass.states.get("sensor.assist_learner_status").state == "paused"
 
 

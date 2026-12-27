@@ -6,13 +6,23 @@ from .normalize import normalize_text
 
 YES, NO, CANCEL = "yes", "no", "cancel"
 
-_YES = frozenset(
-    "yes yeah yep yup sure ok okay please do it that's right correct absolutely definitely "
-    "go ahead of course save remember that one".split()
+_YES = re.compile(r"^(?:yes|yeah|yep|yup|sure|ok|okay|correct|absolutely|definitely|right|exactly)\b")
+_YES_PHRASES = re.compile(
+    r"^(?:go ahead|do it|please do|of course|that's right|that is right|that one|save it|"
+    r"remember it|sounds good)$"
 )
-_YES_CORE = frozenset("yes yeah yep yup sure ok okay correct absolutely definitely right".split())
-_YES_PHRASES = frozenset({"go ahead", "do it", "please do", "of course", "that's right", "that one", "save it", "remember it"})
-_NO = re.compile(r"^(?:no|nope|nah|not that one|not that|wrong one|wrong)\b(?: (?:thanks|thank you))?")
+# What people add to a yes or no without meaning anything more.
+_FILLER = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|ok|okay|please|thanks|thank you|do|it's|it|that's|that|is|was|i|did|"
+    r"the|one|go|ahead|right|correct|of|course|would|be|great|good|save|remember|then|now|"
+    r"absolutely|definitely|exactly|sounds)\b"
+)
+_NEW_REQUEST = re.compile(
+    r"^(?:please )?(?:(?:can|could|would|will) you )?(?:turn|switch|set|make|dim|brighten|play|pause|"
+    r"stop|start|open|close|lock|unlock|tell|what|what's|when|where|who|why|how|is|are|do|does|"
+    r"add|remind|cancel|run|activate|raise|lower|increase|decrease|put|show|call|skip|resume)\b"
+)
+_NO = re.compile(r"^(?:no|nope|nah|not that one|not that|wrong one|wrong|not now|neither|none(?: of them)?|nothing|don't)\b(?: (?:thanks|thank you))?")
 _CANCEL = re.compile(
     r"^(?:no )?(?:cancel(?: (?:that|it))?|never ?mind|forget (?:it|that|about it)|stop(?: it)?|leave it|don't bother)$"
 )
@@ -30,14 +40,22 @@ def parse_reply(raw: str) -> tuple[str | None, str]:
     text = normalize_text(strip_wake_word(raw))
     if _CANCEL.match(text):
         return CANCEL, ""
-    words = text.split()
-    if text in _YES_PHRASES or (
-        0 < len(words) <= 5 and words[0] in _YES_CORE and all(word in _YES for word in words)
-    ):
+    if _YES_PHRASES.match(text):
         return YES, ""
+    if match := _YES.match(text):
+        rest = text[match.end() :].strip()
+        if not _FILLER.sub("", rest).strip():
+            return YES, ""
+        rest = re.sub(r"^(?:i (?:meant|mean)|it's|that's|please)\b ?", "", rest)
+        return YES, rest
     if match := _NO.match(text):
         rest = text[match.end() :].strip()
         if _CANCEL.match(rest):
             return CANCEL, ""
         return NO, _LEAD_IN.sub("", rest).strip()
     return None, _LEAD_IN.sub("", text).strip()
+
+
+def is_new_request(text: str) -> bool:
+    """Whether a reply starts like a command or question of its own."""
+    return len(text.split()) > 1 and bool(_NEW_REQUEST.match(text))

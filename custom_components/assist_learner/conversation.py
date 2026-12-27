@@ -1,6 +1,7 @@
 """The Assist agent: saved sentences first, then AI, then an offer to remember."""
 
 import asyncio
+import dataclasses
 from dataclasses import dataclass, field
 import logging
 import re
@@ -29,15 +30,19 @@ from .adjust import INTENT_ADJUST_LIGHT
 from .aliases import alias_problem
 from .const import DOMAIN, METADATA_KEY
 from .context_adapter import async_recognize
-from .dialogue import CANCEL, NO, YES, parse_reply, strip_wake_word
+from .dialogue import CANCEL, NO, YES, is_new_request, parse_reply, strip_wake_word
 from .generalize import Rule, build_rules, opposite, readable
-from .guard import READ_ONLY_INTENTS, Clarify, Turn, current_turn
+from .guard import READ_ONLY_INTENTS, Clarify, Turn, current_turn, inside_action
 from .learner import Learner
 from .normalize import normalize_text
 from .sensitive import sensitive_reason
 
 _LOGGER = logging.getLogger(__name__)
 
+_NOT_A_NAME = re.compile(
+    r"\b(and|or|at|after|before|when|if|until|in|on|off|for|by|every|tomorrow|tonight|except|but|not|"
+    r"minutes?|hours?|seconds?|\d+)\b"
+)
 PENDING_SECONDS = 120
 AI_TIMEOUT = 45
 MAX_ASKS = 2
@@ -148,7 +153,7 @@ class LocalFirstAgent(ConversationEntity):
             device_id=user_input.device_id,
             satellite_id=user_input.satellite_id,
         )
-        reply, _ = parse_reply(user_input.text)
+        reply, rest = parse_reply(user_input.text)
         # Taken out before it is used, so one answer can't count twice.
         pending = self._pending.pop(key, None)
         ai_asked = self._ai_asked.pop(key, None) is not None
@@ -157,6 +162,12 @@ class LocalFirstAgent(ConversationEntity):
         if reply == CANCEL and (cancelled := self._learner.guard.async_cancel_approval()):
             return self._say(turn, chat_log, f"Cancelled. I won't {cancelled[:1].lower()}{cancelled[1:]}.")
 
+        if ai_asked and reply == YES:
+            turn.asked = next(
+                (c.content or "" for c in reversed(chat_log.content) if c.role == "assistant"), ""
+            )
+        # A delayed command inherits the context of the request that scheduled it.
+        inside = inside_action.set(False)
         token = current_turn.set(turn)
         try:
             if pending is not None:
@@ -169,7 +180,12 @@ class LocalFirstAgent(ConversationEntity):
                 )
                 if text is not None:
                     return self._say(turn, chat_log, text)
-            elif reply in (YES, NO) and not ai_asked:
+                if reply is not None and rest:
+                    # "No, turn off the piano lamp"
+                    turn.text = rest
+            elif reply == NO and rest:
+                turn.text = rest
+            elif reply in (YES, NO) and not rest and not ai_asked:
                 if self._learner.guard.waiting:
                     return self._say(
                         turn, chat_log, "I can't take that by voice. Please use your phone or watch."
@@ -182,6 +198,7 @@ class LocalFirstAgent(ConversationEntity):
         finally:
             turn.closed = True
             current_turn.reset(token)
+            inside_action.reset(inside)
 
     async def _async_local(
         self, key: _Key, turn: Turn, user_input: ConversationInput, chat_log: ChatLog, started: float
@@ -193,6 +210,8 @@ class LocalFirstAgent(ConversationEntity):
                 rules.append((result.intent.name, rule_id))
             return False
 
+        # Without a wake word or a leading "no". The AI still gets every word.
+        user_input = dataclasses.replace(user_input, text=turn.text)
         response = await conversation.async_handle_intents(
             self.hass, user_input, chat_log, intent_filter=note_rule
         )
@@ -222,14 +241,25 @@ class LocalFirstAgent(ConversationEntity):
         result = results[0]
         unmatched = result.unmatched_entities
         phrase = getattr(unmatched.get("name"), "text", None)
-        if set(unmatched) != {"name"} or not isinstance(phrase, str):
+        # A learned rule's "only lights" also shows up here, as a missing domain.
+        if set(unmatched) - {"domain"} != {"name"} or not isinstance(phrase, str):
             return None
         phrase = " ".join(
             word for word in normalize_text(phrase).split() if word not in ("the", "my", "a")
         )
-        slots = {name: entity.value for name, entity in result.entities.items() if name != "name"}
-        domains = self._domains(result.intent.name, slots.get("domain"), result)
-        if not phrase or not domains or len(phrase.split()) > 4:
+        slots = {
+            name: entity.value
+            for name, entity in result.entities.items()
+            if name not in ("name", "assist_learner_entry")
+        }
+        rule = self._learner.store.get((result.intent_metadata or {}).get(METADATA_KEY) or "")
+        domains = (
+            {rule["domain"]}
+            if rule and rule.get("domain")
+            else self._domains(result.intent.name, slots.get("domain"), result)
+        )
+        # "The piano lamp at midnight" is more than a name.
+        if not phrase or not domains or len(phrase.split()) > 4 or _NOT_A_NAME.search(phrase):
             return None
         if (entity_id := tg.nearest(self.hass, phrase, domains)) is None:
             return None
@@ -290,11 +320,13 @@ class LocalFirstAgent(ConversationEntity):
                     satellite_id=user_input.satellite_id,
                     extra_system_prompt=prompt,
                 )
-        except TimeoutError:
-            problem = "timeout"
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("The AI agent failed: %s", err)
+            _LOGGER.warning("The AI agent failed: %s", err or type(err).__name__)
             problem = type(err).__name__
+            # Adds the results that unfinished tool calls are missing. Without them the
+            # AI provider would refuse the rest of this conversation.
+            if hasattr(chat_log, "async_add_error"):
+                chat_log.async_add_error(agent_id, err)
         finally:
             # Tools still running in the background find the turn closed.
             turn.closed = True
@@ -310,9 +342,8 @@ class LocalFirstAgent(ConversationEntity):
         # What the guard decided counts, whatever the AI made of it.
         if turn.question is not None:
             self._log_ai(turn, started, ok=True, note="asked")
-            return self._ask_target(
-                key, turn, chat_log, turn.question, tg.spoken_target(turn.text)
-            )
+            phrase = None if ai_asked else tg.spoken_name(turn.text)
+            return self._ask_target(key, turn, chat_log, turn.question, phrase)
         if turn.notice:
             self._log_ai(turn, started, ok=False, note="approval")
             return self._say(turn, chat_log, turn.notice, error=True)
@@ -377,7 +408,12 @@ class LocalFirstAgent(ConversationEntity):
 
     def _target_name(self, clarify: Clarify) -> str | None:
         if clarify.entity_id:
-            return tg.entity_name(self.hass, clarify.entity_id)
+            name = tg.entity_name(self.hass, clarify.entity_id)
+            if tg.shares_name(self.hass, clarify.entity_id) and (
+                area := tg.entity_area(self.hass, clarify.entity_id)
+            ):
+                return f"{name} in the {area.name}"
+            return name
         if clarify.area_id:
             area = ar.async_get(self.hass).async_get_area(clarify.area_id)
             return area.name if area else None
@@ -406,26 +442,36 @@ class LocalFirstAgent(ConversationEntity):
         assert clarify is not None
         if reply == CANCEL:
             return self._say(turn, chat_log, "OK, I didn't change anything.")
-        if pending.kind == "suggest" and reply == YES:
-            return await self._async_run(key, pending, turn, chat_log)
         if pending.kind == "which" and reply == NO and not rest:
             return self._say(turn, chat_log, "OK, I didn't change anything.")
 
-        if clarify.entity_id:
-            pending.tried.add(clarify.entity_id)
         if rest:
             found, area = tg.find_named(self.hass, rest, clarify.domains)
+            if (
+                len(found) != 1
+                and clarify.entity_id
+                and reply != NO
+                and tg.is_mentioned(self.hass, clarify.entity_id, rest)
+            ):
+                found = [clarify.entity_id]
             if len(found) == 1:
                 clarify.entity_id, clarify.area_id = found[0], None
                 return await self._async_run(key, pending, turn, chat_log)
             if area is not None:
                 clarify.entity_id, clarify.area_id = None, area.id
                 return await self._async_run(key, pending, turn, chat_log)
+            if is_new_request(rest) or len(rest.split()) > 4:
+                return None
+            if await self._async_known(turn, rest):
+                return None
+        elif reply == YES:
+            if pending.kind == "suggest":
+                return await self._async_run(key, pending, turn, chat_log)
         elif reply is None:
             return None
 
-        if rest and reply is None and (len(rest.split()) > 4 or await self._async_known(turn)):
-            return None
+        if clarify.entity_id:
+            pending.tried.add(clarify.entity_id)
         if pending.asks >= MAX_ASKS:
             return self._say(turn, chat_log, "I still don't know which one, so I didn't change anything.")
         lead = f"I can't find “{rest}”. " if rest else ""
@@ -450,6 +496,10 @@ class LocalFirstAgent(ConversationEntity):
         }
         if clarify.entity_id:
             slots["name"] = tg.entity_name(self.hass, clarify.entity_id)
+            if tg.shares_name(self.hass, clarify.entity_id) and (
+                area := tg.entity_area(self.hass, clarify.entity_id)
+            ):
+                slots["area"] = area.name
             ids = {clarify.entity_id}
         else:
             area = ar.async_get(self.hass).async_get_area(clarify.area_id or "")
@@ -495,12 +545,11 @@ class LocalFirstAgent(ConversationEntity):
         offer = Offer()
         done = all(action.status == "done" for action in turn.actions)
         if done and not turn.sensitive and turn.actions:
-            name = slots.get("name")
             wording = original.text
-            if pending.phrase and (name or slots.get("area")):
+            if clarify.entity_id and pending.phrase and not tg.is_generic(pending.phrase):
                 wording = re.sub(
                     rf"\b{re.escape(pending.phrase)}\b",
-                    normalize_text(name or slots["area"]),
+                    normalize_text(slots["name"]),
                     normalize_text(original.text),
                     count=1,
                 )
@@ -512,8 +561,12 @@ class LocalFirstAgent(ConversationEntity):
                 and alias_problem(self.hass, clarify.entity_id, pending.phrase) is None
             ):
                 offer.alias = (clarify.entity_id, pending.phrase)
-            offer.rules = await self._async_new_rules(turn, wording)
+            # A room that had to be asked for wasn't said, so there is no wording to learn.
+            if clarify.entity_id and pending.phrase and not original.more:
+                offer.rules = await self._async_new_rules(turn, wording)
         speech = _speech(response) or self._describe_done(clarify, slots, target)
+        if original.more:
+            speech += " I didn't do the rest, so please ask for it separately."
         return self._offer(key, turn, chat_log, speech, offer, response)
 
     @staticmethod
@@ -587,12 +640,10 @@ class LocalFirstAgent(ConversationEntity):
         rest: str,
     ) -> ConversationResult | None:
         offer = pending.offer
-        if reply is None:
+        if reply is None or (rest and is_new_request(rest)):
             return None
         if reply == CANCEL:
             return self._say(turn, chat_log, "OK, nothing was saved.")
-        if reply == NO and rest and await self._async_known(turn, rest):
-            return None
 
         if pending.kind == "alias":
             assert offer.alias is not None

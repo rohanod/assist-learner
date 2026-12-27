@@ -30,11 +30,20 @@ _SENSITIVE_WORDS = frozenset(
         "unlock",
     }
 )
+# "Garage light" is a light, whatever drives it.
+_HARMLESS_WORDS = frozenset({"fan", "lamp", "lamps", "light", "lighting", "lights"})
+_HARMLESS_COVER_CLASSES = frozenset({"awning", "blind", "curtain", "shade", "shutter", "window"})
 # Domains that only stand in for something else, so their name is the best clue.
 _GENERIC_DOMAINS = frozenset(
     {"automation", "button", "input_boolean", "input_button", "scene", "script", "switch"}
 )
-_VIRTUAL_TRIGGERS = frozenset({"button", "input_boolean", "input_button", "input_select"})
+# Turning one of these on or off can start an automation.
+_TRIGGERS = frozenset(
+    {
+        "button", "fan", "humidifier", "input_boolean", "input_button", "input_number",
+        "input_select", "light", "media_player", "scene", "select", "switch", "vacuum",
+    }
+)
 _MAX_DEPTH = 5
 
 
@@ -73,10 +82,13 @@ def _entity_reason(
     attributes: Mapping[str, Any] = state.attributes if state else {}
     if domain == "cover" and attributes.get("device_class") in SENSITIVE_COVER_CLASSES:
         return f"it is a {attributes['device_class']}"
-    if domain in _GENERIC_DOMAINS:
+    named = domain in _GENERIC_DOMAINS or (
+        domain == "cover" and attributes.get("device_class") not in _HARMLESS_COVER_CLASSES
+    )
+    if named:
         words = set(normalize_text(state.name if state else "").split())
         words |= set(split_entity_id(entity_id)[1].split("_"))
-        if found := sorted(words & _SENSITIVE_WORDS):
+        if not words & _HARMLESS_WORDS and (found := sorted(words & _SENSITIVE_WORDS)):
             return f"its name mentions {found[0]}"
         if domain in ("switch", "button") and _on_sensitive_device(hass, entity_id):
             return "it belongs to a security device"
@@ -89,8 +101,28 @@ def _entity_reason(
 
     if domain in ("script", "automation"):
         return _actions_reason(hass, _raw_config(hass, entity_id), extra, seen)
-    if domain in _VIRTUAL_TRIGGERS:
+    if reason := _template_reason(hass, entity_id, extra, seen):
+        return reason
+    if domain in _TRIGGERS:
         return _triggered_reason(hass, entity_id, extra, seen)
+    return None
+
+
+def _entity(hass: HomeAssistant, entity_id: str) -> Any:
+    component = hass.data.get("entity_components", {}).get(split_entity_id(entity_id)[0])
+    return component.get_entity(entity_id) if component else None
+
+
+def _template_reason(
+    hass: HomeAssistant, entity_id: str, extra: frozenset[str], seen: frozenset[str]
+) -> str | None:
+    """Look at what a template switch, button or light really does."""
+    entity = _entity(hass, entity_id)
+    if getattr(getattr(entity, "platform", None), "platform_name", None) != "template":
+        return None
+    for script in (getattr(entity, "_action_scripts", None) or {}).values():
+        if reason := walk_actions(hass, getattr(script, "sequence", None), extra, seen):
+            return reason
     return None
 
 
@@ -114,18 +146,72 @@ def _raw_config(hass: HomeAssistant, entity_id: str) -> Any:
     return getattr(entity, "raw_config", None)
 
 
+def _mentions(node: Any, entity_id: str) -> bool:
+    """Whether a trigger refers to an entity, also inside a template."""
+    if isinstance(node, Mapping):
+        return any(_mentions(value, entity_id) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(_mentions(value, entity_id) for value in node)
+    return entity_id in str(getattr(node, "template", node))
+
+
 def _triggered_reason(
     hass: HomeAssistant, entity_id: str, extra: frozenset[str], seen: frozenset[str]
 ) -> str | None:
-    """Follow a helper into the automations it can start."""
-    if "automation" not in hass.config.components:
-        return None
-    from homeassistant.components.automation import automations_with_entity  # noqa: PLC0415
-
-    for automation_id in automations_with_entity(hass, entity_id):
-        if reason := _entity_reason(hass, automation_id, extra, seen):
-            return f"it can start {automation_id}, and {reason}"
+    """Follow an entity into the automations it can start."""
+    for state in hass.states.async_all("automation"):
+        config = _raw_config(hass, state.entity_id)
+        if not isinstance(config, Mapping) or state.state == "off":
+            continue
+        triggers = config.get("triggers", config.get("trigger"))
+        if not _mentions(triggers, entity_id):
+            continue
+        if reason := _entity_reason(hass, state.entity_id, extra, seen):
+            return f"it can start {state.entity_id}, and {reason}"
     return None
+
+
+@callback
+def sentence_reason(
+    hass: HomeAssistant, sentences: Iterable[str], extra: Iterable[str] = ()
+) -> str | None:
+    """Return why the automations started by these trigger sentences are sensitive."""
+    wanted = {normalize_text(sentence) for sentence in sentences}
+    for state in hass.states.async_all("automation"):
+        config = _raw_config(hass, state.entity_id)
+        if not isinstance(config, Mapping):
+            continue
+        triggers = config.get("triggers", config.get("trigger"))
+        for trigger in triggers if isinstance(triggers, list) else [triggers]:
+            if not isinstance(trigger, Mapping):
+                continue
+            if trigger.get("trigger", trigger.get("platform")) != "conversation":
+                continue
+            commands = trigger.get("command") or []
+            commands = [commands] if isinstance(commands, str) else commands
+            if wanted & {normalize_text(str(command)) for command in commands} and (
+                reason := _entity_reason(hass, state.entity_id, frozenset(extra), frozenset())
+            ):
+                return reason
+    return None
+
+
+@callback
+def action_reason(
+    hass: HomeAssistant, config: Mapping[str, Any], extra: Iterable[str] = ()
+) -> str | None:
+    """Return why calling one action is sensitive."""
+    return _walk(hass, config, frozenset(extra), frozenset())
+
+
+@callback
+def walk_actions(
+    hass: HomeAssistant, sequence: Any, extra: Iterable[str], seen: frozenset[str] = frozenset()
+) -> str | None:
+    """Return why a list of actions is sensitive. Unreadable counts as sensitive."""
+    if sequence is None:
+        return "its actions can't be read"
+    return _walk(hass, sequence, frozenset(extra), seen)
 
 
 def _actions_reason(
@@ -173,6 +259,9 @@ def _walk(
     if isinstance(action, str):
         if reason := _action_reason(hass, action, node, extra, seen):
             return reason
+    elif action is not None and not isinstance(action, (list, Mapping)):
+        # A validated config holds a Template object here.
+        return "it chooses an action while running"
 
     for key, child in node.items():
         # Conditions and triggers only read.
@@ -201,13 +290,17 @@ def _action_reason(
         return _entity_reason(hass, f"script.{service}", extra, seen)
 
     # These act on any kind of entity, so the target decides.
-    generic = domain in ("homeassistant", "cover", "group", *_GENERIC_DOMAINS)
+    generic = domain in ("homeassistant", "conversation", "cover", "group", *_GENERIC_DOMAINS)
     targets: list[Any] = []
     for source in (node, node.get("target"), node.get("data")):
         if not isinstance(source, Mapping):
-            if isinstance(source, str) and generic:
+            if source is not None and generic:
                 return "it chooses its targets while running"
             continue
+        if domain == "scene" and "entities" in source:
+            if not isinstance(source["entities"], Mapping):
+                return "it chooses its targets while running"
+            targets.extend(source["entities"])
         value = source.get("entity_id")
         targets.extend(value if isinstance(value, list) else [value] if value else [])
         if generic and any(source.get(k) for k in ("area_id", "device_id", "floor_id", "label_id")):

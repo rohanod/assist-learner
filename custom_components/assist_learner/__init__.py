@@ -41,6 +41,7 @@ from .const import (
     SERVICE_REJECT,
     SIGNAL_UPDATED,
 )
+from .guard import DATA_GUARD, async_get_guard
 from .learner import Learner
 from .replay import ReplayIntentHandler
 
@@ -74,7 +75,8 @@ def _unknown(candidate_id: str) -> ServiceValidationError:
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register services."""
+    """Install the guard and register services."""
+    async_get_guard(hass)
 
     async def approve(call: ServiceCall) -> None:
         candidate_id = call.data[ATTR_CANDIDATE_ID]
@@ -189,6 +191,8 @@ async def async_setup_entry(
     intent.async_register(hass, AdjustLightHandler())
     await learner.async_start()
     entry.runtime_data = learner
+    # Runs when a later step fails too, so no half-started learner stays behind.
+    entry.async_on_unload(learner.async_stop)
     _async_retire_replay_agent(hass, entry)
     await panel.async_register_panel(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -212,6 +216,11 @@ async def async_unload_entry(
         panel.async_remove_panel(hass)
         intent.async_remove(hass, REPLAY_INTENT)
         intent.async_remove(hass, INTENT_ADJUST_LIGHT)
-        await entry.runtime_data.async_stop()
         async_dispatcher_send(hass, SIGNAL_UPDATED)
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Lift the approval requirement along with the integration."""
+    if guard := hass.data.get(DATA_GUARD):
+        guard.async_stop()

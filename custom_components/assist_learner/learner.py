@@ -20,10 +20,11 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
 from .aliases import add_alias, alias_problem, remove_alias
-from .approval import Approvals, Decision
+from .approval import Decision
 from .capture import ChatLogCapture
 from .const import (
     CONF_APPROVAL_DEVICES,
@@ -53,11 +54,12 @@ from .context_adapter import async_recognize, unsupported_reason
 from .eligibility import evaluate
 from .exporter import ExportResult, async_export
 from .generalize import Rule, opposite, placeholders
-from .guard import Guard
+from .guard import Policy, async_get_guard
 from .models import Exchange
+from .normalize import normalize_text
 from .sensitive import sensitive_entities
 from .store import LearnerStore
-from .targets import preview, request_area
+from .targets import entity_names, preview, request_area
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,15 +89,8 @@ class Learner:
         # Conversations our own agent took part in. It asks for consent itself.
         self.handled: set[str] = set()
         self.agent_entity_id: str | None = None
-        self.approvals = Approvals(hass)
-        self.guard = Guard(
-            hass,
-            self.approvals,
-            lambda: {"devices": self.options.get(CONF_APPROVAL_DEVICES), "extra": self.sensitive},
-            lambda: self.agent_entity_id,
-            lambda coro, name: entry.async_create_background_task(hass, coro, name),
-            self._on_approval_outcome,
-        )
+        self.guard = async_get_guard(hass)
+        self.approvals = self.guard.approvals
         self._unsubs: list[CALLBACK_TYPE] = []
 
     @property
@@ -156,9 +151,13 @@ class Learner:
 
     async def async_start(self) -> None:
         """Load state and begin capturing."""
+        self.guard.policy = Policy(
+            devices=lambda: self.options.get(CONF_APPROVAL_DEVICES) or [],
+            extra=lambda: self.sensitive,
+            agent_id=lambda: self.agent_entity_id,
+            on_outcome=self._on_approval_outcome,
+        )
         await self.store.async_load()
-        self._unsubs.append(self.approvals.async_start())
-        self._unsubs.append(self.guard.async_start())
 
         if reason := unsupported_reason():
             self._pause(reason)
@@ -187,10 +186,16 @@ class Learner:
         )
         self.async_update_review_issue()
         if any(e["status"] == STATUS_APPROVED for e in self.store.entries.values()):
-            self.hass.async_create_task(self.async_export(), eager_start=False)
+
+            async def export(_hass: HomeAssistant) -> None:
+                await self.async_export()
+
+            # Names are only complete once every integration has loaded.
+            self._unsubs.append(async_at_started(self.hass, export))
 
     async def async_stop(self) -> None:
-        """Stop capturing and flush state."""
+        """Stop capturing and flush state. The guard stays, and refuses until we're back."""
+        self.guard.policy = None
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -340,8 +345,22 @@ class Learner:
         if not self.store.async_forget(entry_id):
             return False
         self.async_update_review_issue()
-        await self.async_export()
+        result = await self.async_export()
+        if result.file_error:
+            _LOGGER.error("A deleted command may still work: %s", result.file_error)
         return True
+
+    async def async_change_rules(self, rule_ids: list[str], change: str) -> int:
+        """Turn off, turn on or delete many rules with one export. Returns how many changed."""
+        changed = 0
+        for rule_id in rule_ids:
+            if change == "delete":
+                changed += self.store.async_forget(rule_id)
+            else:
+                changed += self.store.async_set_enabled(rule_id, change == "enable")
+        if changed:
+            await self.async_export()
+        return changed
 
     @callback
     def async_learn_last(self) -> str | None:
@@ -394,6 +413,7 @@ class Learner:
                 kept = ", ".join(sorted(placeholders(entry["sentence"]))) or "no { } parts"
                 return f"Keep the same parts in braces: {kept}."
             entry["sentence"] = sentence
+            entry["replace_block"] = True
             entry["user_sentence"] = False
         if enabled is not None:
             entry["enabled"] = enabled
@@ -506,8 +526,11 @@ class Learner:
         self, entry: dict[str, Any], user_input: ConversationInput
     ) -> str | None:
         """Check the original wording against Home Assistant itself, without running it."""
+        if entry.get("user_sentence"):
+            # The user reworded it on purpose, so the original wording may no longer fit.
+            return None
         found = await async_recognize(
-            self.hass, dataclasses.replace(user_input, text=entry["raw_text"]), strict=True
+            self.hass, dataclasses.replace(user_input, text=self._wording(entry)), strict=True
         )
         if not found or (found[0].intent_metadata or {}).get(METADATA_KEY) != entry["id"]:
             return "Home Assistant doesn't match the original wording to it"
@@ -516,9 +539,26 @@ class Learner:
         slots = {name: value.value for name, value in found[0].entities.items()}
         domains = {entity_id.partition(".")[0] for entity_id in entry["entities"]}
         targets = {state.entity_id for state in preview(self.hass, slots, domains)}
-        if targets != set(entry["entities"]):
+        wanted = {e for e in entry["entities"] if self.hass.states.get(e)}
+        # For a room, some lights may have been off or unable to change.
+        by_room = "name" not in slots and ("area" in slots or "floor" in slots)
+        if not (wanted <= targets if by_room else wanted == targets):
             return "it would reach other devices than the original request did"
         return None
+
+    def _wording(self, entry: dict[str, Any]) -> str:
+        """The original wording, with the current name of the device or room."""
+        if not entry.get("general"):
+            return entry["raw_text"]
+        text = entry["sample"]
+        for key, said in entry["expect"].items():
+            name = said
+            if key == "name":
+                names = entity_names(self.hass, entry["entities"][0])
+                if names and said not in (normalize_text(n) for n in names):
+                    name = names[0]
+            text = text.replace(f"{{{key}}}", name)
+        return text
 
     async def _on_approval_outcome(
         self, decision: Decision, summary: str, error: str | None, satellite_id: str | None
@@ -601,6 +641,8 @@ class Learner:
     def _on_entity_registry_updated(self, event: Event) -> None:
         data = event.data
         action = data.get("action")
+        if (old := data.get("old_entity_id")) and (new := data.get("entity_id")):
+            self.store.async_rename_entity(old, new)
         if action == "remove":
             ids = {data.get("entity_id")}
             reason = "a target entity was removed"

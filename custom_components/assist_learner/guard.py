@@ -1,7 +1,7 @@
 """Checks every Assist action before it is dispatched.
 
-Local sentences and AI tools both end up in an intent handler or in a tool of
-the Assist API. Both are wrapped here, so the checks hold for every pipeline
+Local sentences and AI tools end up in an intent handler, a sentence trigger or
+an LLM tool. All of them are wrapped here, so the checks hold for every pipeline
 and agent, not only for ours:
 
 * a sensitive target is held until a phone approves it;
@@ -18,20 +18,21 @@ from dataclasses import dataclass, field
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, override
 
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant import async_should_expose
 from homeassistant.const import EVENT_COMPONENT_LOADED
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, State, callback
-from homeassistant.helpers import area_registry as ar, intent, llm
+from homeassistant.helpers import area_registry as ar, floor_registry as fr, intent, llm
+from homeassistant.util.hass_dict import HassKey
 
 from . import targets as tg
 from .adjust import INTENT_ADJUST_LIGHT
 from .approval import Approvals, Decision
 from .const import DOMAIN
-from .normalize import contains_phrase, normalize_text
-from .sensitive import _walk, sensitive_reason
+from .normalize import contains_phrase, is_relative, normalize_text
+from .sensitive import action_reason, sensitive_reason, sentence_reason, walk_actions
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,9 +47,8 @@ READ_ONLY_INTENTS = frozenset(
 # In these a `name` slot isn't an entity the user pointed at.
 _UNTARGETED_PLATFORMS = frozenset({"shopping_list", "todo"})
 _EVERYTHING = frozenset({"all", "every", "everything", "everywhere", "whole", "entire", "house", "home"})
-_RELATIVE = re.compile(
-    r"\b(warmer|cooler|colder|brighter|dimmer|darker|brighten|dim|a (?:bit|little|touch) (?:more|less))\b"
-)
+_HERE = re.compile(r"\b(here|this room)\b")
+
 
 
 @dataclass(slots=True)
@@ -92,6 +92,10 @@ class Turn:
     # Set when an approval was requested or refused. Replaces the AI's wording.
     notice: str | None = None
     sensitive: bool = False
+    # Another guess was dropped, because only one can be asked about.
+    more: bool = False
+    # The AI's question that this request answers with a yes.
+    asked: str = ""
     closed: bool = False
     seen: dict[str, Any] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -107,15 +111,17 @@ class Turn:
         return any(action.status == "unknown" for action in self.actions)
 
 
+DATA_GUARD: HassKey[Guard] = HassKey("assist_learner_guard")
+_CALL_ACTION = "homeassistant__call_action"
+_TARGET_SLOTS = frozenset({"name", "area", "floor", "domain", "device_class"})
+
 current_turn: ContextVar[Turn | None] = ContextVar("assist_learner_turn", default=None)
 _tool_name: ContextVar[str | None] = ContextVar("assist_learner_tool", default=None)
 _raw_slots: ContextVar[dict[str, Any] | None] = ContextVar("assist_learner_slots", default=None)
-# Set only while an approved action runs, to the entities the phone was shown.
-_approved: ContextVar[frozenset[str] | None] = ContextVar("assist_learner_approved", default=None)
 
 # Set while an action runs. A script or saved command may start further ones, which
 # are part of it: they still need approval, but aren't a new request.
-_inside: ContextVar[bool] = ContextVar("assist_learner_inside", default=False)
+inside_action: ContextVar[bool] = ContextVar("assist_learner_inside", default=False)
 
 
 def _refuse(intent_obj: intent.Intent, text: str) -> intent.IntentResponse:
@@ -161,34 +167,64 @@ def describe(hass: HomeAssistant, intent_type: str, slots: dict[str, Any], ids: 
         name = tg.entity_name(hass, entity_id)
         area = tg.entity_area(hass, entity_id)
         parts.append(f"{verb} {name}" + (f" ({area.name})" if area else ""))
+    if not parts:
+        parts = [re.sub(r"(?<!^)(?=[A-Z])", " ", intent_type.removeprefix("Hass")).capitalize()]
+    # Without resolved devices, what was said is the only clue to the target.
+    hidden = _TARGET_SLOTS if ids else {"domain", "device_class"}
     extra = ", ".join(
         f"{key} {value}"
         for key, value in slots.items()
-        if key not in ("name", "area", "floor", "domain", "device_class") and value not in (None, "")
+        if key not in hidden and value not in (None, "")
     )
-    return "; ".join(parts) + (f". Settings: {extra}" if extra else "")
+    return "; ".join(parts) + (f" ({extra})" if extra else "")
+
+
+class _GuardedIntents(dict[str, intent.IntentHandler]):
+    """The registry of intent handlers. Wraps whatever is registered, also after a reload."""
+
+    def __init__(self, handlers: dict[str, intent.IntentHandler], guard: Guard) -> None:
+        super().__init__(handlers)
+        self._guard = guard
+
+    @override
+    def __setitem__(self, intent_type: str, handler: intent.IntentHandler) -> None:
+        self._guard.async_wrap_handler(handler)
+        super().__setitem__(intent_type, handler)
+
+
+@dataclass(slots=True)
+class Policy:
+    """What the loaded config entry adds. Without one, sensitive actions are refused."""
+
+    devices: Callable[[], list[str]]
+    extra: Callable[[], list[str]]
+    agent_id: Callable[[], str | None]
+    on_outcome: Callable[[Decision, str, str | None, str | None], Awaitable[None]]
+
+
+@callback
+def async_get_guard(hass: HomeAssistant) -> Guard:
+    """Return the guard, installing it the first time.
+
+    It stays for the life of the process, so there is no gap while the config
+    entry reloads or when it fails to load.
+    """
+    if (guard := hass.data.get(DATA_GUARD)) is None:
+        guard = hass.data[DATA_GUARD] = Guard(hass)
+        guard.async_start()
+    return guard
 
 
 class Guard:
-    """Wraps intent handlers and the Assist API while the integration is loaded."""
+    """Wraps intent handlers, LLM tools and sentence triggers."""
 
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        approvals: Approvals,
-        options: Callable[[], dict[str, Any]],
-        agent_id: Callable[[], str | None],
-        run_background: Callable[[Awaitable[None], str], asyncio.Task],
-        on_outcome: Callable[[Decision, str, str | None, str | None], Awaitable[None]],
-    ) -> None:
-        """Initialize. `options` returns {"devices": [...], "extra": [...]}."""
+    def __init__(self, hass: HomeAssistant) -> None:
+        """Initialize."""
         self._hass = hass
-        self._approvals = approvals
-        self._options = options
-        self._agent_id = agent_id
-        self._run_background = run_background
-        self._on_outcome = on_outcome
+        self.approvals = Approvals(hass)
+        self.policy: Policy | None = None
         self._undo: dict[int, tuple[Any, tuple[str, ...]]] = {}
+        self._stops: list[CALLBACK_TYPE] = []
         self._waiting: asyncio.Task | None = None
         self._waiting_for: str | None = None
         # From here on the action is running and can't be withdrawn.
@@ -202,38 +238,95 @@ class Guard:
     # -- installing ---------------------------------------------------------
 
     @callback
-    def async_start(self) -> CALLBACK_TYPE:
-        """Install now and after every component that loads later."""
-        self.async_install()
-        unsub = self._hass.bus.async_listen(
-            EVENT_COMPONENT_LOADED, callback(lambda _event: self.async_install())
+    def async_start(self) -> None:
+        """Wrap everything there is, and everything that comes later."""
+        handlers = self._hass.data.get(intent.DATA_KEY) or {}
+        for handler in handlers.values():
+            self.async_wrap_handler(handler)
+        self._hass.data[intent.DATA_KEY] = _GuardedIntents(handlers, self)
+        self._stops.append(self.approvals.async_start())
+        self._stops.append(
+            self._hass.bus.async_listen(
+                EVENT_COMPONENT_LOADED, callback(lambda _event: self._wrap_shared())
+            )
         )
-
-        @callback
-        def stop() -> None:
-            unsub()
-            if self._waiting:
-                self._waiting.cancel()
-            for target, names in self._undo.values():
-                for name in names:
-                    target.__dict__.pop(name, None)
-            self._undo.clear()
-
-        return stop
+        self._wrap_shared()
 
     @callback
-    def async_install(self) -> None:
-        """Wrap whatever isn't wrapped yet. Safe to call often."""
-        for handler in intent.async_get(self._hass):
-            if id(handler) in self._undo or handler.intent_type in READ_ONLY_INTENTS:
-                continue
-            if isinstance(handler, intent.DynamicServiceIntentHandler):
-                self._wrap_service_handler(handler)
-            else:
-                self._wrap_other_handler(handler)
+    def async_stop(self) -> None:
+        """Take every wrapper off again. Only for when the integration is removed."""
+        for stop in self._stops:
+            stop()
+        self._stops.clear()
+        if self._waiting:
+            self._waiting.cancel()
+        for target, names in self._undo.values():
+            for name in names:
+                target.__dict__.pop(name, None)
+        self._undo.clear()
+        self._hass.data[intent.DATA_KEY] = dict(self._hass.data[intent.DATA_KEY])
+        self._hass.data.pop(DATA_GUARD, None)
+
+    @callback
+    def _wrap_shared(self) -> None:
         for api in llm.async_get_apis(self._hass):
-            if api.id == llm.LLM_API_ASSIST and id(api) not in self._undo:
+            if id(api) not in self._undo:
                 self._wrap_api(api)
+        agent = conversation.async_get_agent(self._hass)
+        if agent is not None and id(agent) not in self._undo:
+            self._wrap_triggers(agent)
+
+    @callback
+    def async_wrap_handler(self, handler: intent.IntentHandler) -> None:
+        """Wrap one intent handler. Safe to call often."""
+        if id(handler) in self._undo or handler.intent_type in READ_ONLY_INTENTS:
+            return
+        if isinstance(handler, intent.DynamicServiceIntentHandler):
+            self._wrap_service_handler(handler)
+        else:
+            self._wrap_other_handler(handler)
+
+    def _wrap_triggers(self, agent: Any) -> None:
+        """Check automations that start with a spoken sentence."""
+        run = getattr(agent, "_handle_trigger_result", None)
+        if run is None:
+            _LOGGER.error(
+                "Can't check sentence triggers on this Home Assistant version. Automations "
+                "with a sentence trigger run without approval"
+            )
+            return
+
+        async def handle(result: Any, user_input: Any, chat_log: Any) -> str:
+            sentences = [
+                match.intent_sentence.text
+                for match in result.matched_triggers.values()
+                if match.intent_sentence is not None
+            ]
+
+            @callback
+            def reason() -> str | None:
+                return sentence_reason(self._hass, sentences, self._extra)
+
+            if (why := reason()) is None:
+                return await run(result, user_input, chat_log)
+
+            async def dispatch() -> str | None:
+                # The original conversation is over by now.
+                await run(result, user_input, conversation.ChatLog(self._hass, "approval"))
+                return None
+
+            return self._hold(
+                f"Run the automation for “{result.sentence}”",
+                why,
+                dispatch,
+                lambda: reason() == why,
+                user_input.context,
+                user_input.device_id,
+                user_input.satellite_id,
+            )
+
+        agent._handle_trigger_result = handle  # noqa: SLF001
+        self._remember(agent, "_handle_trigger_result")
 
     def _remember(self, target: Any, *names: str) -> None:
         self._undo[id(target)] = (target, names)
@@ -289,17 +382,22 @@ class Guard:
                 async def dispatch(_states: list[State]) -> intent.IntentResponse:
                     return await run(intent_obj)
 
-                # An intent_script runs whatever actions the user gave it.
-                config = getattr(handler, "config", None)
-                script = config.get("action") if isinstance(config, dict) else None
-                reason = None
-                if script is not None:
-                    sequence = getattr(script, "sequence", None)
-                    reason = (
-                        _walk(self._hass, sequence, self._extra, frozenset())
-                        if sequence is not None
-                        else "its actions can't be read"
-                    )
+                @callback
+                def reason() -> str | None:
+                    # An intent_script runs whatever actions the user gave it.
+                    config = getattr(handler, "config", None)
+                    script = config.get("action") if isinstance(config, dict) else None
+                    if script is not None:
+                        return walk_actions(
+                            self._hass, getattr(script, "sequence", None), self._extra
+                        )
+                    if targeted and not match():
+                        # It picks its own target, so any of them could be the one.
+                        for state in tg.exposed_states(self._hass, platforms):
+                            if why := sensitive_reason(self._hass, state.entity_id, self._extra):
+                                return f"it may reach {state.name}, and {why}"
+                    return None
+
                 return await self._async_check(intent_obj, match(), dispatch, match, reason)
             finally:
                 _raw_slots.reset(token)
@@ -312,7 +410,6 @@ class Guard:
 
         async def async_get_api_instance(llm_context: llm.LLMContext) -> llm.APIInstance:
             instance = await get_instance(llm_context)
-            self.async_install()
             for tool in instance.tools:
                 if "async_call" not in tool.__dict__:
                     self._wrap_tool(tool)
@@ -329,10 +426,15 @@ class Guard:
             try:
                 if isinstance(tool, llm.ActionTool):
                     return await self._async_script(tool, call, tool_input, llm_context)
+                if tool.name == _CALL_ACTION and (
+                    held := self._hold_action(call, tool_input, llm_context)
+                ):
+                    return held
                 if (
                     current_turn.get()
                     and hasattr(llm_context, "agent_id")
-                    and (agent_id := self._agent_id())
+                    and self.policy
+                    and (agent_id := self.policy.agent_id())
                 ):
                     # A delayed command must come back through our agent.
                     llm_context = dataclasses.replace(llm_context, agent_id=agent_id)
@@ -355,7 +457,38 @@ class Guard:
 
     @property
     def _extra(self) -> frozenset[str]:
-        return frozenset(self._options().get("extra") or ())
+        return frozenset(self.policy.extra() if self.policy else ())
+
+    def _hold_action(self, call, tool_input, llm_context) -> llm.ToolResult | None:
+        """Check the tool with which admins can call any action."""
+        config = {
+            key: tool_input.tool_args[key]
+            for key in ("action", "target", "data")
+            if key in tool_input.tool_args
+        }
+
+        @callback
+        def reason() -> str | None:
+            return action_reason(self._hass, config, self._extra)
+
+        if (why := reason()) is None:
+            return None
+
+        async def dispatch() -> str | None:
+            result = await call(self._hass, tool_input, llm_context)
+            return "it failed" if getattr(result, "error", False) else None
+
+        details = ", ".join(f"{k}: {v}" for k, v in config.items() if k != "action" and v)
+        text = self._hold(
+            f"Call {config.get('action')}" + (f" ({details})" if details else ""),
+            why,
+            dispatch,
+            lambda: reason() == why,
+            llm_context.context or Context(),
+            llm_context.device_id,
+            None,
+        )
+        return llm.ToolResult(data={"error": text}, error=True)
 
     async def _async_script(self, tool, call, tool_input, llm_context) -> Any:
         """Treat a script tool like turning the script on."""
@@ -413,16 +546,10 @@ class Guard:
         states: list[State],
         dispatch: Callable[[list[State]], Awaitable[intent.IntentResponse]],
         rematch: Callable[[], list[State]],
-        reason: str | None = None,
+        reason: Callable[[], str | None] | None = None,
     ) -> intent.IntentResponse:
-        approved = _approved.get()
-        if approved is not None:
-            if {state.entity_id for state in states} != approved:
-                return _refuse(intent_obj, "The target changed, so nothing was done.")
-            return await dispatch(states)
-
         turn = current_turn.get()
-        if turn is None or _inside.get():
+        if turn is None or inside_action.get():
             if held := self._hold_if_sensitive(intent_obj, states, dispatch, rematch, reason):
                 return held
             return await dispatch(states)
@@ -451,8 +578,10 @@ class Guard:
             if problem := self._check_ai_call(turn, intent_obj, slots, states):
                 return problem
 
+        # The same change to the same devices counts once, however the AI words the target.
+        settings = {k: v for k, v in slots.items() if not states or k not in _TARGET_SLOTS}
         key = json.dumps(
-            [intent_obj.intent_type, slots, sorted(s.entity_id for s in states)],
+            [intent_obj.intent_type, settings, sorted(s.entity_id for s in states)],
             sort_keys=True,
             default=str,
         )
@@ -470,15 +599,16 @@ class Guard:
             "unknown",
         )
         turn.actions.append(action)
-        token = _inside.set(True)
+        token = inside_action.set(True)
         try:
             response = await dispatch(states)
         except intent.IntentError:
             # Some targets may have changed before the error.
             action.status = "unknown" if len(states) > 1 else "failed"
+            turn.seen[key] = _refuse(intent_obj, "That already failed, so I didn't try again.")
             raise
         finally:
-            _inside.reset(token)
+            inside_action.reset(token)
         if response.response_type is intent.IntentResponseType.ERROR:
             action.status = "failed"
         else:
@@ -505,8 +635,8 @@ class Guard:
             return None
         if (
             intent_obj.intent_type == "HassLightSet"
-            and _RELATIVE.search(text)
-            and not re.search(r"\d", text)
+            and slots.keys() & {"brightness", "temperature"}
+            and is_relative(text)
         ):
             return _refuse(
                 intent_obj,
@@ -515,30 +645,45 @@ class Guard:
             )
         if not states:
             return None
+        # A "yes" to the AI's own question also means what that question named.
+        text = f"{text} {normalize_text(turn.asked)}" if turn.asked else text
 
-        guess = Clarify(
-            intent_obj.intent_type, slots, {state.domain for state in states}
-        )
+        guess = Clarify(intent_obj.intent_type, slots, {state.domain for state in states})
+        here = tg.request_area(self._hass, turn.device_id, turn.satellite_id)
+        everything = bool(set(text.split()) & _EVERYTHING)
         named = slots.get("name")
-        if named and named != "all":
+        if _HERE.search(text) and (not named or named == "all"):
+            areas = {area.id for s in states if (area := tg.entity_area(self._hass, s.entity_id))}
+            if here and areas == {here.id}:
+                return None
+            # "In here" without a known room must never become the whole home.
+            guess.area_id = areas.pop() if len(areas) == 1 else None
+        elif named and named != "all":
             if all(tg.is_mentioned(self._hass, state.entity_id, text) for state in states):
                 return None
             guess.entity_id = states[0].entity_id
         elif area_name := slots.get("area"):
             area = next(iter(intent.find_areas(area_name, ar.async_get(self._hass))), None)
-            here = tg.request_area(self._hass, turn.device_id, turn.satellite_id)
-            if area is None or (here and here.id == area.id):
+            if area is None or everything or (here and here.id == area.id):
                 return None
             if any(contains_phrase(text, name) for name in (area.name, *area.aliases)):
                 return None
             guess.area_id = area.id
-        elif slots.get("floor") or len(states) == 1:
-            if slots.get("floor") or tg.is_mentioned(self._hass, states[0].entity_id, text):
+        elif floor_name := slots.get("floor"):
+            floor = next(iter(intent.find_floors(floor_name, fr.async_get(self._hass))), None)
+            if everything or floor is None:
+                return None
+            if any(contains_phrase(text, name) for name in (floor.name, *floor.aliases)):
+                return None
+        elif everything:
+            return None
+        elif len(states) == 1:
+            if tg.is_mentioned(self._hass, states[0].entity_id, text):
                 return None
             guess.entity_id = states[0].entity_id
-        elif set(text.split()) & _EVERYTHING:
-            return None
 
+        if turn.question is not None:
+            turn.more = True
         if turn.question is None:
             turn.question = guess
         return _refuse(
@@ -553,74 +698,112 @@ class Guard:
         self, intent_obj, states, dispatch, rematch, reason
     ) -> intent.IntentResponse | None:
         """Start an approval and return what to say, or None for an ordinary action."""
-        extra = self._extra
         ids = sorted(state.entity_id for state in states)
-        for entity_id in ids:
-            reason = reason or sensitive_reason(self._hass, entity_id, extra)
-        if reason is None:
-            return None
 
+        @callback
+        def why() -> str | None:
+            if reason and (found := reason()):
+                return found
+            extra = self._extra
+            return next(
+                (r for e in ids if (r := sensitive_reason(self._hass, e, extra))), None
+            )
+
+        if (found := why()) is None:
+            return None
         raw = _raw_slots.get()
         slots = _slot_values(raw if raw is not None else intent_obj.slots)
-        summary = describe(self._hass, intent_obj.intent_type, slots, ids) or intent_obj.intent_type
-        devices = self._options().get("devices") or []
+        summary = describe(self._hass, intent_obj.intent_type, slots, ids)
+
+        async def run() -> str | None:
+            response = await dispatch(rematch())
+            if response.response_type is intent.IntentResponseType.ERROR:
+                return response.speech.get("plain", {}).get("speech") or "it failed"
+            return "only part of it worked" if response.failed_results else None
+
+        text = self._hold(
+            summary,
+            found,
+            run,
+            lambda: sorted(s.entity_id for s in rematch()) == ids and why() == found,
+            intent_obj.context,
+            intent_obj.device_id,
+            intent_obj.satellite_id,
+        )
+        return _refuse(intent_obj, text)
+
+    @callback
+    def _hold(
+        self,
+        summary: str,
+        reason: str,
+        dispatch: Callable[[], Awaitable[str | None]],
+        unchanged: Callable[[], bool],
+        context: Context,
+        device_id: str | None,
+        satellite_id: str | None,
+    ) -> str:
+        """Ask a phone about one action and return what to say meanwhile.
+
+        `dispatch` returns why it failed, or None. It only runs after an approval
+        and if `unchanged` still holds, so the phone never approves something else.
+        """
+        devices = self.policy.devices() if self.policy else []
         if self.waiting:
-            text = f"I'm still waiting for approval to {_lower(self._waiting_for)}. Nothing else was done."
-        elif not self._approvals.async_available(devices):
+            text = (
+                f"I'm still waiting for approval to {_lower(self._waiting_for)}. "
+                "Nothing else was done."
+            )
+        elif not self.approvals.async_available(devices):
             text = (
                 f"I can't {_lower(summary)}, because that needs approval on a phone "
                 "and none is available."
             )
         else:
-            area = tg.request_area(
-                self._hass, intent_obj.device_id, intent_obj.satellite_id
-            )
-            shown = summary + (f". Asked from {area.name}" if area else "")
+            shown = summary
+            if not _is_plain(reason):
+                shown += f". Careful: {reason}"
+            if area := tg.request_area(self._hass, device_id, satellite_id):
+                shown += f". Asked from {area.name}"
             self._waiting_for = summary
             self._running = False
-            self._waiting = self._run_background(
+            self._waiting = self._hass.async_create_background_task(
                 self._async_approve_and_run(
-                    intent_obj, frozenset(ids), dispatch, rematch, shown, summary, devices, reason
+                    summary, shown, dispatch, unchanged, context, devices, satellite_id
                 ),
-                f"{DOMAIN} approval",
+                "assist_learner approval",
             )
             text = f"Approve it on your phone or watch to {_lower(summary)}. You have 30 seconds."
         if turn := current_turn.get():
             turn.notice = text
             turn.sensitive = True
-        return _refuse(intent_obj, text)
+        return text
 
     async def _async_approve_and_run(
-        self, intent_obj, ids, dispatch, rematch, shown, summary, devices, reason
+        self, summary, shown, dispatch, unchanged, context, devices, satellite_id
     ) -> None:
-        # This task outlives the turn that asked.
+        # This task outlives the request that asked, but still belongs to it.
         current_turn.set(None)
-        _inside.set(False)
-        decision = await self._approvals.async_request(devices, shown)
+        inside_action.set(True)
+        decision = await self.approvals.async_request(devices, shown)
         error: str | None = None
         if decision is Decision.APPROVED:
+            user = await self._hass.auth.async_get_user(context.user_id) if context.user_id else None
             # Names, exposure and permissions may have changed while waiting.
-            states = rematch()
-            user_id = intent_obj.context.user_id
-            user = await self._hass.auth.async_get_user(user_id) if user_id else None
-            if {state.entity_id for state in states} != ids:
+            if not unchanged():
                 error = "the target changed"
-            elif user_id and (user is None or not user.is_active):
+            elif context.user_id and (user is None or not user.is_active):
                 error = "the account that asked is no longer active"
             else:
-                _approved.set(ids)
                 self._running = True
                 try:
-                    response = await dispatch(states)
-                    if response.response_type is intent.IntentResponseType.ERROR:
-                        error = response.speech.get("plain", {}).get("speech") or "it failed"
-                    elif response.failed_results:
-                        error = "only part of it worked"
+                    error = await dispatch()
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("Approved action failed: %s", err)
                     error = "it failed, or didn't finish"
-        _LOGGER.info("Approval for %r (%s): %s", summary, reason, decision)
-        await self._on_outcome(decision, summary, error, intent_obj.satellite_id)
+        _LOGGER.info("Approval to %s: %s", _lower(summary), decision)
+        if self.policy:
+            await self.policy.on_outcome(decision, summary, error, satellite_id)
 
     @callback
     def async_cancel_approval(self) -> str | None:
@@ -631,6 +814,10 @@ class Guard:
         return self._waiting_for
 
 
+def _is_plain(reason: str) -> bool:
+    """Whether the target's name already says why, as with a lock."""
+    return bool(re.fullmatch(r"it is an? [a-z ]+", reason))
+
+
 def _lower(text: str | None) -> str:
     return text[:1].lower() + text[1:] if text else "do that"
-

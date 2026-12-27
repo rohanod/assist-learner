@@ -55,8 +55,11 @@ def _prefer_local_enabled(hass: HomeAssistant) -> bool | None:
         )
     except ImportError:
         return None
+    own = _own_agents(hass)
     return any(
-        pipeline.prefer_local_intents
+        # Our own agent tries saved sentences itself.
+        pipeline.conversation_engine in own
+        or pipeline.prefer_local_intents
         and pipeline.conversation_engine not in (None, HOME_ASSISTANT_AGENT, "homeassistant")
         for pipeline in async_get_pipelines(hass)
     )

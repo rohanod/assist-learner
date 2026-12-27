@@ -199,6 +199,13 @@ def _recognize(text: str, intents: Any, slot_lists: dict, context: dict | None, 
     raise ExportValidationError("too many missing slot lists")
 
 
+def _spoken(name: str) -> str:
+    """A name the way the default agent matches it, without punctuation."""
+    from hassil.util import remove_punctuation  # noqa: PLC0415
+
+    return " ".join(remove_punctuation(name).split())
+
+
 class _Validator:
     """Runs in the executor. Mirrors how the default agent merges sentence files."""
 
@@ -218,7 +225,11 @@ class _Validator:
         self.other_docs = [_tag_custom(doc) for doc in other_docs]
         self.slot_lists = {
             key: TextSlotList.from_tuples(
-                [(name, name, {"domain": domain} if domain else {}) for name, domain, _ in values],
+                [
+                    (_spoken(name), name, {"domain": domain} if domain else {})
+                    for name, domain, _ in values
+                    if _spoken(name)
+                ],
                 allow_template=False,
             )
             for key, values in names.items()
@@ -226,6 +237,7 @@ class _Validator:
         self.names = names
         self.area_names = area_names
         self._existing: Any = None
+        self._manual_intents: Any = None
 
     def _base(self) -> dict[str, Any]:
         base = json.loads(json.dumps(self.builtin))
@@ -277,7 +289,7 @@ class _Validator:
                 (n for n, _ in choices if normalize_text(n) == original),
                 next((n for n, e in choices if e in entry["entities"]), choices[0][0]),
             )
-            text = text.replace(f"{{{key}}}", normalize_text(name))
+            text = text.replace(f"{{{key}}}", _spoken(name))
             expect[key] = name
         return text, expect
 
@@ -315,11 +327,38 @@ class _Validator:
                 )
             self._check_reach(entry, intent_type, context)
 
-        intents = self._intents(own)
-        if entry.get("user_sentence"):
-            return
-        if not self._matches(entry, intents):
-            raise ExportValidationError("the sentence does not recognize its own utterance")
+        # Alone, so that a broken template can be blamed on this entry.
+        self._parse(own)
+
+    @staticmethod
+    def _parse(own: dict[str, Any]) -> None:
+        from hassil import Intents  # noqa: PLC0415
+
+        try:
+            for data in Intents.from_dict(own).intents.values():
+                for item in data.data:
+                    _ = item.sentences
+        except Exception as err:
+            raise ExportValidationError(f"the pattern doesn't parse: {err}") from err
+
+    def _manual(self) -> Any:
+        """Only the sentences the user wrote, or None without any."""
+        if self._manual_intents is None:
+            docs = [doc for doc in self.other_docs if any(True for _ in _iter_blocks(doc))]
+            if not docs:
+                return None
+            merged: dict[str, Any] = {
+                key: json.loads(json.dumps(value))
+                for key, value in self.builtin.items()
+                if key not in ("intents", "responses")
+            }
+            merged["intents"] = {}
+            for doc in docs:
+                _merge(merged, json.loads(json.dumps(doc)))
+            from hassil import Intents  # noqa: PLC0415
+
+            self._manual_intents = Intents.from_dict(merged)
+        return self._manual_intents
 
     def _check_reach(
         self, entry: dict[str, Any], intent_type: str, context: dict[str, Any] | None
@@ -339,17 +378,28 @@ class _Validator:
                 raise ExportValidationError(
                     f"“{text}” already means something else ({other.intent.name})"
                 )
+        # A sentence the user wrote wins over a learned one, whichever device it names.
+        if (manual := self._manual()) is None:
+            return
+        for key in sample[1]:
+            for name, domain, _ in self.names[key]:
+                if key == "name" and entry.get("domain") and domain != entry["domain"]:
+                    continue
+                for text in _wordings(entry["sentence"], {**sample[1], key: name}):
+                    found = _recognize(text, manual, self.slot_lists, context, self.variant)
+                    if found is not None and not found.unmatched_entities:
+                        raise ExportValidationError(f"you already have a sentence for “{text}”")
 
-    def check_file(self, doc: dict[str, Any], entries: list[dict[str, Any]]) -> None:
-        """Validate the whole file merged with everything else."""
+    def check_file(
+        self, doc: dict[str, Any], entries: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Check the whole file merged with everything else. Returns entries that fail."""
         intents = self._intents(doc)
-        for entry in entries:
-            if entry.get("user_sentence"):
-                continue
-            if not self._matches(entry, intents):
-                raise ExportValidationError(
-                    f"entry {entry['id']} no longer recognizes in the merged file"
-                )
+        return [
+            entry
+            for entry in entries
+            if not entry.get("user_sentence") and not self._matches(entry, intents)
+        ]
 
 
 def _wordings(sentence: str, names: dict[str, str], limit: int = 24) -> list[str]:
@@ -361,7 +411,7 @@ def _wordings(sentence: str, names: dict[str, str], limit: int = 24) -> list[str
     filled = []
     for text in texts[:limit]:
         for key, name in names.items():
-            text = text.replace(f"{{{key}}}", normalize_text(name))
+            text = text.replace(f"{{{key}}}", _spoken(name))
         text = text.replace("{color}", "red")
         filled.append(" ".join(re.sub(r"\{[^}]*\}", "50", text).split()))
     return filled
@@ -377,6 +427,14 @@ def _write_atomic(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _configured_intents(hass: HomeAssistant) -> dict[str, Any]:
+    """Return the sentences from configuration.yaml."""
+    from homeassistant.components.conversation import async_get_agent  # noqa: PLC0415
+
+    config = getattr(async_get_agent(hass), "_config_intents_config", None)
+    return {"intents": dict((config or {}).get("intents") or {})}
 
 
 def _slot_names(hass: HomeAssistant) -> tuple[SlotNames, dict[str, str]]:
@@ -412,19 +470,26 @@ def _plan_variant(
     existing = _read_yaml(path)
     kept: list[tuple[str, dict[str, Any]]] = []
     handled: set[str] = set()
+    # Already in the file and checked before.
+    unchanged: set[str] = set()
     for intent_type, block in _iter_blocks(existing):
         entry_id = (block.get("metadata") or {}).get(METADATA_KEY)
         if not entry_id:
             kept.append((intent_type, block))
             continue
         entry = known.get(entry_id)
-        if entry is None or not is_exportable(entry, replay):
+        if entry is None or entry["status"] != STATUS_APPROVED or not entry.get("enabled", True):
             # Off means off, also for a block that was edited by hand.
             continue
-        if entry.get("export_hash") and block_hash(intent_type, block) != entry["export_hash"]:
+        by_hand = (
+            entry.get("export_hash") and block_hash(intent_type, block) != entry["export_hash"]
+        )
+        if by_hand and not entry.get("replace_block"):
             # Hand-edited: never rewrite it.
             kept.append((intent_type, block))
             handled.add(entry_id)
+        elif not by_hand:
+            unchanged.add(entry_id)
 
     hashes: dict[str, str] = {}
     exported: list[dict[str, Any]] = []
@@ -444,7 +509,11 @@ def _plan_variant(
             result.errors[entry["id"]] = "another learned sentence has the same wording"
             continue
         try:
-            validator.check_entry(entry, intent_type, block)
+            if (
+                entry["id"] not in unchanged
+                or block_hash(intent_type, block) != entry["export_hash"]
+            ):
+                validator.check_entry(entry, intent_type, block)
         except ExportValidationError as err:
             result.errors[entry["id"]] = str(err)
             continue
@@ -453,10 +522,33 @@ def _plan_variant(
         hashes[entry["id"]] = block_hash(intent_type, block)
         exported.append(entry)
 
-    doc: dict[str, Any] = {"language": variant, "intents": {}}
-    for intent_type, block in kept:
-        doc["intents"].setdefault(intent_type, {"data": []})["data"].append(block)
-    validator.check_file(doc, exported)
+    def build() -> dict[str, Any]:
+        doc: dict[str, Any] = {"language": variant, "intents": {}}
+        for intent_type, block in kept:
+            doc["intents"].setdefault(intent_type, {"data": []})["data"].append(block)
+        return doc
+
+    doc = build()
+    failing = validator.check_file(doc, exported)
+    # What already worked stays. A renamed lamp or a device that is still starting
+    # can make the test wording fail while the sentence itself is fine.
+    new = [
+        entry
+        for entry in failing
+        if entry["id"] not in unchanged or hashes[entry["id"]] != entry["export_hash"]
+    ]
+    for entry in new:
+        result.errors[entry["id"]] = "the sentence does not recognize its own utterance"
+        del hashes[entry["id"]]
+    if new:
+        bad = {entry["id"] for entry in new}
+        kept = [
+            (kind, block)
+            for kind, block in kept
+            if (block.get("metadata") or {}).get(METADATA_KEY) not in bad
+        ]
+        exported = [entry for entry in exported if entry["id"] not in bad]
+        doc = build()
     return doc, exported, hashes
 
 
@@ -470,8 +562,10 @@ def _export_variant_sync(
     area_names: dict[str, str],
     result: ExportResult,
     replay: bool,
+    yaml_intents: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, str], bool]:
-    validator = _Validator(variant, _other_custom_docs(other_docs_dir, path), names, area_names)
+    others = [*_other_custom_docs(other_docs_dir, path), yaml_intents]
+    validator = _Validator(variant, others, names, area_names)
     doc, exported, hashes = _plan_variant(
         path, variant, entries, known, validator, result, replay
     )
@@ -513,6 +607,7 @@ async def async_export(
         by_variant.setdefault(default_variant, [])
 
     names, area_names = _slot_names(hass)
+    yaml_intents = _configured_intents(hass)
     wrote_any = False
     for variant, entries in by_variant.items():
         path = sentences_path(hass, variant)
@@ -528,11 +623,14 @@ async def async_export(
                 area_names,
                 result,
                 replay,
+                yaml_intents,
             )
         except (ExportValidationError, OSError, yaml.YAMLError) as err:
             _LOGGER.error("Assist Learner export for %s failed: %s", variant, err)
             result.file_error = f"{variant}: {err}"
             continue
+        for entry in entries:
+            entry.pop("replace_block", None)
         for entry in exported:
             entry["export_hash"] = hashes[entry["id"]]
             entry["export_error"] = None

@@ -278,6 +278,17 @@ class LearnerStore:
         self.async_schedule_save()
 
     @callback
+    def async_rename_entity(self, old: str, new: str) -> None:
+        """Follow an entity to its new id. Fixed rules are marked stale elsewhere."""
+        for alias in self.data["aliases"].values():
+            if alias["entity_id"] == old:
+                alias["entity_id"] = new
+        for entry in self.entries.values():
+            if entry.get("general"):
+                entry["entities"] = [new if e == old else e for e in entry["entities"]]
+        self.async_schedule_save()
+
+    @callback
     def async_clear_history(self) -> None:
         """Forget what was said and the counters. Rules stay."""
         self.data["history"] = []

@@ -69,3 +69,21 @@ def contains_phrase(text: str, phrase: str) -> bool:
     if not phrase:
         return False
     return f" {phrase} " in f" {text} "
+
+
+_BARE_CHANGE = re.compile(r"\b(dim|brighten)\b")
+_ABSOLUTE = re.compile(
+    r"\d|\b(half|halfway|quarter|third|full|fully|max|maximum|min|minimum|lowest|highest|"
+    r"candlelight|daylight|one|two|three|five|ten|twenty|thirty|forty|fifty|sixty|seventy|"
+    r"eighty|ninety|hundred)\b"
+)
+_TO_VALUE = re.compile(r"\bto \S*(?:\d|half|quarter|full|max|min|ten|ty\b|hundred)")
+
+
+def is_relative(text: str) -> bool:
+    """Whether a normalized request asks for a change from the current value."""
+    if _TO_VALUE.search(text):
+        return False
+    if re.search(r"\b(warmer|cooler|colder|brighter|dimmer|darker)\b", text):
+        return True
+    return bool(_BARE_CHANGE.search(text)) and not _ABSOLUTE.search(text)

@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from difflib import SequenceMatcher
+import re
 from typing import Any
 
 from homeassistant.components import conversation
@@ -63,6 +64,17 @@ def entity_area(hass: HomeAssistant, entity_id: str) -> ar.AreaEntry | None:
         if device := dr.async_get(hass).async_get(entry.device_id):
             area_id = dr.async_get_effective_area_id(hass, device)
     return ar.async_get(hass).async_get_area(area_id) if area_id else None
+
+
+@callback
+def shares_name(hass: HomeAssistant, entity_id: str) -> bool:
+    """Whether another exposed entity answers to the same name."""
+    name = normalize_text(entity_name(hass, entity_id))
+    return any(
+        state.entity_id != entity_id
+        and any(normalize_text(n) == name for n in entity_names(hass, state.entity_id))
+        for state in exposed_states(hass)
+    )
 
 
 @callback
@@ -132,6 +144,21 @@ def spoken_target(text: str) -> str | None:
             best = run
         run = []
     return " ".join(best) or None
+
+
+_COMMAND = re.compile(
+    r"^(?:(?:can|could|would|will) you )?(?:please )?(?:turn|switch|set|make|dim|brighten|put|get|"
+    r"open|close|start|stop|run|activate|play|pause|raise|lower|increase|decrease|change|adjust)\b"
+)
+
+
+def spoken_name(text: str) -> str | None:
+    """What the user called the target, if the wording is clearly a command about one."""
+    text = normalize_text(text)
+    phrase = spoken_target(text)
+    if phrase is None or not _COMMAND.match(text) or re.search(r"\b(?:i|i'm|we|you)\b", phrase):
+        return None
+    return phrase
 
 
 def is_generic(phrase: str) -> bool:

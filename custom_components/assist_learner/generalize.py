@@ -11,12 +11,19 @@ import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import area_registry as ar, intent
+from homeassistant.helpers import area_registry as ar, floor_registry as fr, intent
 
 from . import targets as tg
 from .adjust import INTENT_ADJUST_LIGHT
 from .eligibility import RANGE_SLOTS
-from .normalize import NormalizationError, check_utterance, is_number, normalize_text
+from .normalize import (
+    NormalizationError,
+    check_utterance,
+    contains_phrase,
+    is_number,
+    is_relative,
+    normalize_text,
+)
 
 _POLITE = re.compile(r"^(?:(?:hey|ok|okay) )?(?:(?:can|could|would|will) you )?(?:please )?|(?: please)?$")
 _OPPOSITES = {"warmer": "cooler", "cooler": "warmer", "brighter": "dimmer", "dimmer": "brighter"}
@@ -86,9 +93,12 @@ def build_rules(
         return []
 
     if len(actions) > 1 or actions[0].intent_type.startswith("script__"):
-        return _replay_rules(text, actions, entities)
+        return _replay_rules(hass, text, actions, entities, device_id, satellite_id)
 
     action = actions[0]
+    if is_relative(text) and action.intent_type != INTENT_ADJUST_LIGHT:
+        # One absolute result says nothing about the change that was asked for.
+        return []
     slots = {
         key: value[0] if isinstance(value, list) and len(value) == 1 else value
         for key, value in action.slots.items()
@@ -105,6 +115,12 @@ def build_rules(
         if found := _replace_phrase(text, tg.entity_names(hass, entities[0]), "{name}"):
             open_text = sample = found[0]
             expect["name"] = found[1]
+        # The AI may add the room. If it wasn't said, it isn't part of the rule.
+        for key, find in (("area", intent.find_areas), ("floor", intent.find_floors)):
+            registry = ar.async_get(hass) if key == "area" else fr.async_get(hass)
+            place = next(iter(find(slots[key], registry)), None) if key in slots else None
+            if place and not any(contains_phrase(text, n) for n in (place.name, *place.aliases)):
+                slots.pop(key)
     elif area_name := slots.get("area"):
         area = next(iter(intent.find_areas(area_name, ar.async_get(hass))), None)
         here = tg.request_area(hass, device_id, satellite_id)
@@ -154,7 +170,10 @@ def build_rules(
 
     if domain and "domain" not in open_slots and action.intent_type != INTENT_ADJUST_LIGHT:
         open_slots["domain"] = domain
-    tool = action.tool_name or f"intent__{action.intent_type}"
+    tool = action.tool_name or ""
+    if not tool.endswith(f"__{action.intent_type}"):
+        # A script tool, or no tool at all when the user picked the target.
+        tool = f"intent__{action.intent_type}"
     base = Rule(
         sentence=text,
         sample=text,
@@ -193,18 +212,50 @@ def _flexible(tokens: list[str]) -> list[str]:
     return result
 
 
-def _replay_rules(text: str, actions: list[Any], entities: list[str]) -> list[Rule]:
+def _replay_rules(
+    hass: HomeAssistant,
+    text: str,
+    actions: list[Any],
+    entities: list[str],
+    device_id: str | None,
+    satellite_id: str | None,
+) -> list[Rule]:
     """Keep several actions, or a script with values, exactly as they were."""
     if any(is_number(token) for token in text.split()) or not all(a.tool_name for a in actions):
         return []
-    calls = [
-        {"name": a.tool_name, "args": dict(a.slots.get("arguments") or {})}
-        if a.tool_name.startswith("script__")
-        else {"name": a.tool_name, "slots": dict(a.slots)}
-        for a in actions
-    ]
+    here = tg.request_area(hass, device_id, satellite_id)
+    calls: list[dict[str, Any]] = []
+    spoken_rooms = relative_rooms = 0
+    for action in actions:
+        if action.tool_name.startswith("script__"):
+            args = dict(action.slots.get("arguments") or {})
+            calls.append({"name": action.tool_name, "args": args})
+            continue
+        slots = dict(action.slots)
+        if room := slots.get("area"):
+            area = next(iter(intent.find_areas(room, ar.async_get(hass))), None)
+            if area and any(contains_phrase(text, n) for n in (area.name, *area.aliases)):
+                spoken_rooms += 1
+            elif area and here and area.id == here.id:
+                # Said in this room, so it means the room it is said in.
+                del slots["area"]
+                relative_rooms += 1
+            else:
+                return []
+        calls.append({"name": action.tool_name, "slots": slots})
+    if relative_rooms and (spoken_rooms or relative_rooms != len(calls)):
+        # Replaying fills in one room for every step, which would be wrong here.
+        return []
     return [
-        Rule(sentence=text, sample=text, text=text, calls=calls, entities=entities, replay_only=True)
+        Rule(
+            sentence=text,
+            sample=text,
+            text=text,
+            calls=calls,
+            entities=entities,
+            room_relative=bool(relative_rooms),
+            replay_only=True,
+        )
     ]
 
 

@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from homeassistant.components import conversation
+from homeassistant.components.light.intent import async_setup_intents
 from homeassistant.core import Context, HomeAssistant, ServiceCall
 from homeassistant.helpers import area_registry as ar, entity_registry as er, llm
 from homeassistant.setup import async_setup_component
@@ -117,6 +118,9 @@ async def home(hass: HomeAssistant, house: House, fake_llm: FakeLLMAgent, monkey
     from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 
     async_expose_entity(hass, "conversation", lock.entity_id, True)
+    # The light's intents and AI tools, without its services, which are mocked.
+    await async_setup_intents(hass)
+    hass.config.components.add("light")
     monkeypatch.setattr(approval, "_registrations", lambda _: {"mobile_app_phone": OWNER})
 
     entry = MockConfigEntry(

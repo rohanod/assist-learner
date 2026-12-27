@@ -10,7 +10,7 @@ runs. Everything touching that private surface lives here so a core change
 breaks one module, loudly.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from typing import Any
 
@@ -180,6 +180,10 @@ async def async_recognize(
     from homeassistant.components.conversation import async_get_agent  # noqa: PLC0415
 
     agent = async_get_agent(hass)
+    if not strict:
+        # The agent caches a strict miss by its text, and then skips the looser stages
+        # for that text. A space makes it another entry and matches the same.
+        user_input = replace(user_input, text=f"{user_input.text} ")
     if hasattr(agent, "async_recognize_intents"):
         return await agent.async_recognize_intents(user_input, strict_intents_only=strict)
     # Before 2026.12.

@@ -1,7 +1,7 @@
 {
   "domain": "assist_learner",
   "name": "Helpmeet: Assist Learner",
-  "after_dependencies": ["assist_pipeline", "frontend", "http", "panel_custom", "websocket_api"],
+  "after_dependencies": ["assist_pipeline", "frontend", "http", "mobile_app", "panel_custom", "websocket_api"],
   "codeowners": ["@rohanod"],
   "config_flow": true,
   "dependencies": ["conversation", "intent", "llm", "repairs"],

@@ -29,7 +29,7 @@ jobs:
           fi
       - name: Install conversation requirements pinned by the installed core
         run: |
-          uv run python - <<'EOF' > requirements.txt
+          uv run --no-sync python - <<'EOF' > requirements.txt
           import json, pathlib, homeassistant
           base = pathlib.Path(homeassistant.__file__).parent / "components"
           reqs = set()
@@ -39,8 +39,8 @@ jobs:
           print("\n".join(sorted(reqs)))
           EOF
           uv pip install -r requirements.txt
-      - run: uv run python -c "import homeassistant.const as c; print(c.__version__)"
-      - run: uv run pytest -q
+      - run: uv run --no-sync python -c "import homeassistant.const as c; print(c.__version__)"
+      - run: uv run --no-sync pytest -q
 
   hassfest:
     runs-on: ubuntu-latest

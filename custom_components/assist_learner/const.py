@@ -51,6 +51,8 @@ DECISION_REJECT: Final = "reject"
 DECISION_DEFER: Final = "defer"
 DECISIONS: Final = (DECISION_APPROVE, DECISION_REJECT, DECISION_DEFER)
 
+ISSUES_URL: Final = "https://github.com/rohanod/assist-learner/issues"
+
 CARD_FILENAME: Final = "assist-learner-card.js"
 PANEL_FILENAME: Final = "assist-learner-panel.js"
 PANEL_URL: Final = f"/{DOMAIN}/{PANEL_FILENAME}"

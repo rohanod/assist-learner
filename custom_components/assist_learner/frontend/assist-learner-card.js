@@ -508,7 +508,7 @@ const register = () => {
     name: "Assist Learner",
     description: "Commands waiting for review, and the custom phrases already captured. Open either list.",
     preview: true,
-    documentationURL: "https://github.com/Helpmeeters/assist-learner#dashboard-card",
+    documentationURL: "https://github.com/rohanod/assist-learner#dashboard-card",
   });
 };
 

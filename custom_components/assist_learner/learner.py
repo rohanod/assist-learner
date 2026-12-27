@@ -40,6 +40,7 @@ from .const import (
     DEFAULT_THRESHOLD,
     DOMAIN,
     IDLE_TIMEOUT,
+    ISSUES_URL,
     ISSUE_CAPTURE_PAUSED,
     ISSUE_EXPORT_FAILED,
     ISSUE_REVIEW,
@@ -213,7 +214,7 @@ class Learner:
             is_fixable=False,
             severity=ir.IssueSeverity.ERROR,
             translation_key=ISSUE_CAPTURE_PAUSED,
-            translation_placeholders={"reason": reason},
+            translation_placeholders={"reason": reason, "issues_url": ISSUES_URL},
         )
         self._notify()
 
@@ -644,6 +645,7 @@ class Learner:
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=ISSUE_WATCHDOG,
+                translation_placeholders={"issues_url": ISSUES_URL},
             )
         else:
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_WATCHDOG)

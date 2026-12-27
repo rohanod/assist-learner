@@ -187,7 +187,8 @@ def snapshot(hass: HomeAssistant) -> dict[str, Any]:
             for alias in reversed(list(data["aliases"].values()))
         ],
         "history": data["history"][: -_SHOWN_HISTORY - 1 : -1],
-        "daily": dict(sorted(data["daily"].items())[-_SHOWN_DAYS:]),
+        # Copied, because the counters change in place and are compared later.
+        "daily": {day: dict(n) for day, n in sorted(data["daily"].items())[-_SHOWN_DAYS:]},
         "repeated": [
             {"text": text, "count": count} for text, count in asked.most_common(5) if count > 1
         ],
@@ -219,7 +220,8 @@ def ws_subscribe(
                 changed = [rule for rule in value if before.get(rule["id"]) != rule]
                 gone = [rule_id for rule_id in before if rule_id not in now]
                 if changed or gone or key not in sent:
-                    update[key] = {"set": changed, "gone": gone}
+                    # After a reconnect the panel may still hold rules that are gone.
+                    update[key] = {"set": changed, "gone": gone, "all": key not in sent}
                 sent[key] = now
             elif key not in sent or sent[key] != value:
                 update[key] = sent[key] = value
@@ -274,8 +276,10 @@ async def ws_delete_rule(
 ) -> None:
     """Delete a rule."""
     learner = _learner(hass)
-    done = learner and await learner.async_forget(msg["rule_id"])
-    _finish(connection, msg, None if done else "That command is already gone.")
+    problem = "Assist Learner isn't running."
+    if learner:
+        problem = await learner.async_change_rules([msg["rule_id"]], "delete")
+    _finish(connection, msg, problem)
 
 
 @websocket_api.websocket_command(
@@ -292,8 +296,10 @@ async def ws_change_rules(
 ) -> None:
     """Turn many rules on or off, or delete them."""
     learner = _learner(hass)
-    changed = await learner.async_change_rules(msg["rule_ids"], msg["change"]) if learner else 0
-    _finish(connection, msg, None if changed else "Nothing was changed.")
+    problem = "Assist Learner isn't running."
+    if learner:
+        problem = await learner.async_change_rules(msg["rule_ids"], msg["change"])
+    _finish(connection, msg, problem)
 
 
 @websocket_api.websocket_command(

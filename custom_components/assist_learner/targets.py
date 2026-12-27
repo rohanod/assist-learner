@@ -12,6 +12,7 @@ from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
     entity_registry as er,
+    floor_registry as fr,
     intent,
 )
 
@@ -156,9 +157,26 @@ def spoken_name(text: str) -> str | None:
     """What the user called the target, if the wording is clearly a command about one."""
     text = normalize_text(text)
     phrase = spoken_target(text)
+    left = [w for w in text.split() if w not in _CARRIER and not w.replace(".", "").isdigit()]
+    if phrase != " ".join(left):
+        # "The lamp next to the sofa" describes it, and part of that is no name.
+        return None
     if phrase is None or not _COMMAND.match(text) or re.search(r"\b(?:i|i'm|we|you)\b", phrase):
         return None
     return phrase
+
+
+@callback
+def says_more_than_a_name(hass: HomeAssistant, phrase: str) -> bool:
+    """Whether a phrase holds a room, a colour or another part of a command."""
+    if any(word in _CARRIER for word in phrase.split()):
+        return True
+    places = [*ar.async_get(hass).async_list_areas(), *fr.async_get(hass).async_list_floors()]
+    return any(
+        contains_phrase(phrase, name)
+        for place in places
+        for name in (place.name, *(place.aliases or ()))
+    )
 
 
 def is_generic(phrase: str) -> bool:

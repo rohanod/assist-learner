@@ -83,7 +83,7 @@ Commands that can't be written as one ordinary sentence (several actions, or scr
 
 ## Install
 
-1. In HACS, add this repository as a custom repository (type: Integration) and install **Helpmeet: Assist Learner**.
+1. In the Home Assistant Marketplace (or HACS on older versions), add this repository as a custom repository of type Integration and install **Helpmeet: Assist Learner**.
 2. Restart Home Assistant.
 3. Go to **Settings > Devices & services > Add integration > Helpmeet: Assist Learner**.
 
@@ -179,7 +179,7 @@ Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## Written with AI assistance
 
-Much of this integration's code, tests, and documentation was written with the help of AI coding assistants, then reviewed, tested, and directed by a human maintainer. Its behavior is covered by end-to-end tests that run against both Home Assistant stable and beta. If something looks wrong, please [open an issue](https://github.com/Helpmeeters/assist-learner/issues).
+Much of this integration's code, tests, and documentation was written with the help of AI coding assistants, and tested. Its behavior is covered by end-to-end tests. If something looks wrong, please [open an issue](https://github.com/rohanod/assist-learner/issues).
 
 ## License
 

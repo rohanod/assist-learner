@@ -152,7 +152,7 @@ class ReplayIntentHandler(intent.IntentHandler):
                 device_id=intent_obj.device_id,
             ),
         )
-        failed = False
+        failed = worked = False
         for call in calls:
             try:
                 result = tool_result_dict(await api.async_call_tool(call))
@@ -162,7 +162,12 @@ class ReplayIntentHandler(intent.IntentHandler):
                 continue
             if "error" in result or result.get("response_type") == "error":
                 failed = True
-        if failed:
+            else:
+                worked = True
+        if failed and worked:
+            # Saying that it failed would make people repeat it, and what worked runs twice.
+            response.async_set_speech("Only part of that worked.")
+        elif failed:
             response.async_set_error(
                 intent.IntentResponseErrorCode.FAILED_TO_HANDLE, "Sorry, that didn't work."
             )

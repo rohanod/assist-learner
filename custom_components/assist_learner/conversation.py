@@ -228,7 +228,7 @@ class LocalFirstAgent(ConversationEntity):
                 ok=ok,
                 ms=self._since(started),
             )
-            return self._finish(turn, chat_log, response, turn.notice or _speech(response))
+            return self._finish(turn, chat_log, response, turn.notice or _speech(response) or "Done.")
         return await self._async_near_miss(key, turn, user_input, chat_log)
 
     async def _async_near_miss(
@@ -260,6 +260,9 @@ class LocalFirstAgent(ConversationEntity):
         )
         # "The piano lamp at midnight" is more than a name.
         if not phrase or not domains or len(phrase.split()) > 4 or _NOT_A_NAME.search(phrase):
+            return None
+        # "Kitchen lights blue" isn't a name that was misheard, but a request for the AI.
+        if tg.says_more_than_a_name(self.hass, phrase):
             return None
         if (entity_id := tg.nearest(self.hass, phrase, domains)) is None:
             return None
@@ -360,7 +363,14 @@ class LocalFirstAgent(ConversationEntity):
         offer = Offer()
         if succeeded and turn.actions and not turn.sensitive and not ai_asked:
             offer.rules = await self._async_new_rules(turn, turn.text)
-        return self._offer(key, turn, chat_log, speech or "Done.", offer, result.response)
+        if not speech:
+            if succeeded and turn.actions:
+                speech = "Done."
+            elif turn.acted:
+                speech = "Only part of that may have worked, so please check."
+            else:
+                speech = "Sorry, I didn't do anything."
+        return self._offer(key, turn, chat_log, speech, offer, result.response)
 
     def _offline(
         self, turn: Turn, chat_log: ChatLog, started: float, problem: str
@@ -562,7 +572,15 @@ class LocalFirstAgent(ConversationEntity):
             ):
                 offer.alias = (clarify.entity_id, pending.phrase)
             # A room that had to be asked for wasn't said, so there is no wording to learn.
-            if clarify.entity_id and pending.phrase and not original.more:
+            # Nor is there one if "the light" only meant this lamp this time, or if the
+            # request was about more than the one that was asked about.
+            if (
+                clarify.entity_id
+                and pending.phrase
+                and not tg.is_generic(pending.phrase)
+                and not original.more
+                and not original.actions
+            ):
                 offer.rules = await self._async_new_rules(turn, wording)
         speech = _speech(response) or self._describe_done(clarify, slots, target)
         if original.more:
@@ -640,7 +658,8 @@ class LocalFirstAgent(ConversationEntity):
         rest: str,
     ) -> ConversationResult | None:
         offer = pending.offer
-        if reply is None or (rest and is_new_request(rest)):
+        # "Yes, but only for the bedside lamp" isn't a yes to what was asked.
+        if reply is None or (rest and (reply == YES or is_new_request(rest))):
             return None
         if reply == CANCEL:
             return self._say(turn, chat_log, "OK, nothing was saved.")

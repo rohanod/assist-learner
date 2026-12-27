@@ -6,7 +6,7 @@ Only the latest release receives fixes.
 
 ## Reporting a vulnerability
 
-Please don't open a public issue. Report it privately through GitHub's [private vulnerability reporting](https://github.com/Helpmeeters/assist-learner/security/advisories/new) instead.
+Please don't open a public issue. Report it privately through GitHub's [private vulnerability reporting](https://github.com/rohanod/assist-learner/security/advisories/new) instead.
 
 Include what you found, how to reproduce it, and what an attacker could do with it. You should get a reply within a week.
 

@@ -232,8 +232,8 @@ class Guard:
 
     @property
     def waiting(self) -> bool:
-        """Whether an approval request is open."""
-        return self._waiting is not None and not self._waiting.done()
+        """Whether an approval request is open. An approved action may still be running."""
+        return self._waiting is not None and not self._waiting.done() and not self._running
 
     # -- installing ---------------------------------------------------------
 
@@ -808,7 +808,7 @@ class Guard:
     @callback
     def async_cancel_approval(self) -> str | None:
         """Withdraw the waiting approval. Returns what it was for."""
-        if not self.waiting or self._running:
+        if not self.waiting or self._waiting is None:
             return None
         self._waiting.cancel()
         return self._waiting_for

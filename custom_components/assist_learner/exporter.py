@@ -80,7 +80,10 @@ def is_exportable(entry: dict[str, Any], replay: bool) -> bool:
 
 
 def _response_key(
-    intent_type: str, slots: dict[str, Any], responses: dict[str, Any]
+    intent_type: str,
+    slots: dict[str, Any],
+    responses: dict[str, Any],
+    lists: frozenset[str] = frozenset(),
 ) -> str | None:
     """The built-in response key named after the entry's single domain, if one exists.
 
@@ -89,12 +92,25 @@ def _response_key(
     reply (for example "Unlocking") with a `response` key; `responses` is the same
     table the default agent uses, so we only reuse keys that really exist.
     """
+    available = responses.get(intent_type) or {}
+    if intent_type == "HassLightSet":
+        # Named after what is set. Without one, the light changes and nothing is said.
+        return next(
+            (key for key in ("brightness", "color", "temperature") if key in {*slots, *lists}
+             and key in available),
+            None,
+        )
     domain = slots.get("domain")
     if isinstance(domain, list):
         domain = domain[0] if len(domain) == 1 else None
     if isinstance(domain, str) and domain != "default" and domain in (responses.get(intent_type) or {}):
         return domain
     return None
+
+
+def _slots_in(sentence: str) -> frozenset[str]:
+    """The slots a template fills, such as brightness in {brightness:brightness}."""
+    return frozenset(ref.rpartition(":")[2] for ref in re.findall(r"\{([^{}]*)\}", sentence))
 
 
 def build_block(
@@ -113,7 +129,9 @@ def build_block(
         intent_type = call["name"].partition("__")[2]
         if call["slots"]:
             block["slots"] = dict(call["slots"])
-            if response := _response_key(intent_type, block["slots"], responses or {}):
+            if response := _response_key(
+                intent_type, block["slots"], responses or {}, _slots_in(entry["sentence"])
+            ):
                 block["response"] = response
     context: dict[str, Any] = {}
     if entry.get("room_relative"):

@@ -46,7 +46,7 @@ def parse_reply(raw: str) -> tuple[str | None, str]:
         rest = text[match.end() :].strip()
         if not _FILLER.sub("", rest).strip():
             return YES, ""
-        rest = re.sub(r"^(?:i (?:meant|mean)|it's|that's|please)\b ?", "", rest)
+        rest = re.sub(r"^(?:i (?:meant|mean)|it's|that's|please|and|but)\b ?", "", rest)
         return YES, rest
     if match := _NO.match(text):
         rest = text[match.end() :].strip()

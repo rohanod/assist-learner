@@ -177,6 +177,88 @@ async def test_what_counts_as_sensitive(home: Home) -> None:  # noqa: F811
     assert not why("light.porch", "Porch"), "it only reacts to the lock"
 
 
+async def test_targets_are_resolved_like_home_assistant_does(home: Home) -> None:  # noqa: F811
+    """A device, room or registry id leads to the lock just like its entity id."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+
+    from custom_components.assist_learner.sensitive import action_reason
+
+    hass, registry = home.hass, er.async_get(home.hass)
+    lock = registry.async_get("lock.front_door")
+    config_entry = next(e for e in hass.config_entries.async_entries("test"))
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=config_entry.entry_id, identifiers={("test", "door")}, name="Door"
+    )
+    registry.async_update_entity("lock.front_door", device_id=device.id)
+    kitchen = home.house.kitchen.id
+    dr.async_get(hass).async_update_device(device.id, area_id=kitchen)
+
+    held = [
+        # The mocked lock's integration is called "test".
+        {"action": "test.open_now", "target": {"device_id": device.id}},
+        {"action": "test.open_now", "target": {"area_id": kitchen}},
+        {"action": "test.open_now", "target": {"entity_id": "{{ door }}"}},
+        {"action": "homeassistant.turn_off", "target": {"area_id": kitchen}},
+        {"action": "homeassistant.turn_off", "target": {"entity_id": lock.id}},
+        {"action": "homeassistant.turn_off", "target": {"entity_id": "Lock.Front_Door"}},
+        {"action": " Lock.Unlock ", "target": {"entity_id": "x.y"}},
+        {"device_id": device.id, "domain": "button", "type": "press", "entity_id": lock.id},
+    ]
+    for action in held:
+        assert action_reason(hass, action), action
+    fine = [
+        {"action": "homeassistant.turn_off", "target": {"area_id": home.house.bedroom.id}},
+        {"action": "light.turn_off", "target": {"area_id": kitchen}},
+        {"action": "light.turn_on", "target": {"entity_id": "light.piano_lamp"}},
+    ]
+    for action in fine:
+        assert not action_reason(hass, action), action
+
+
+async def test_waiting_for_a_sentence_is_held(home: Home) -> None:  # noqa: F811
+    """An automation that listens halfway can't be answered by voice either."""
+    from custom_components.assist_learner.sensitive import sentence_reason
+
+    waiting = {"wait_for_trigger": [{"trigger": "conversation", "command": "let them in"}]}
+    assert await async_setup_component(
+        home.hass,
+        "automation",
+        {
+            "automation": [
+                {
+                    "alias": "Doorbell",
+                    "triggers": [{"trigger": "event", "event_type": "bell"}],
+                    "actions": [waiting, {"action": "lock.unlock", "target": LOCK}],
+                }
+            ]
+        },
+    )
+    assert sentence_reason(home.hass, ["let them in"])
+
+
+async def test_linked_light_automations_stay_ordinary(home: Home) -> None:  # noqa: F811
+    """A chain of harmless automations doesn't make a light sensitive."""
+    chain = ["light.piano_lamp", *(f"light.step_{i}" for i in range(8)), "light.piano_lamp"]
+    automations = [
+        {
+            "alias": f"Step {i}",
+            "triggers": [{"trigger": "state", "entity_id": source}],
+            "actions": [{"action": "light.turn_on", "target": {"entity_id": target}}],
+        }
+        for i, (source, target) in enumerate(zip(chain, chain[1:]))
+    ]
+    automations.append(
+        {
+            "alias": "Lock up",
+            "triggers": [{"trigger": "state", "entity_id": "light.piano_lamp_2"}],
+            "actions": [{"action": "lock.lock", "target": LOCK}],
+        }
+    )
+    assert await async_setup_component(home.hass, "automation", {"automation": automations})
+    assert sensitive_reason(home.hass, "light.piano_lamp") is None
+    assert sensitive_reason(home.hass, "light.piano_lamp_2")
+
+
 async def test_room_wide_command_with_a_lock_is_held(home: Home) -> None:  # noqa: F811
     """A lock can't hide in "everything"."""
     home.ai_does(("intent__HassTurnOff", {"domain": ["light", "lock"], "name": "all"}))
@@ -342,7 +424,55 @@ async def test_many_changes_at_once(home: Home) -> None:  # noqa: F811
     await home.say("yes")
     ids = [rule["id"] for rule in home.rules]
     assert len(ids) == 2
-    assert await home.learner.async_change_rules([*ids, "gone"], "disable") == 2
+    assert await home.learner.async_change_rules([*ids, "gone"], "disable") is None
     assert not any(rule["enabled"] for rule in home.rules)
-    assert await home.learner.async_change_rules(ids, "delete") == 2
+    with patch(
+        "custom_components.assist_learner.exporter._write_atomic", side_effect=OSError("disk full")
+    ):
+        await home.learner.async_change_rules(ids, "enable")
+        assert not any(rule["enabled"] for rule in home.rules), "a failed write changes nothing"
+    assert await home.learner.async_change_rules(ids, "delete") is None
     assert not home.rules
+
+
+# -- second review ------------------------------------------------------------
+
+
+async def test_room_and_colour_are_not_a_misheard_name(home: Home) -> None:  # noqa: F811
+    """Only a slightly wrong name is asked about locally."""
+    home.ai_does(("light__HassLightSet", {"area": "Kitchen", "color": "blue"}), reply="Blue it is.")
+    speech = await home.say("turn the kitchen lights blue")
+    assert speech.startswith("Blue it is.")
+    assert home.ai.calls == 1
+
+
+async def test_empty_answer_never_claims_success(home: Home) -> None:  # noqa: F811
+    """No action means no "Done"."""
+    home.ai_does(reply="")
+    assert await home.say("make things cosy for me") == "Sorry, I didn't do anything."
+
+
+@pytest.mark.parametrize("answer", ["yes but only for the bedside lamp", "yes and turn off the piano lamp"])
+async def test_only_a_plain_yes_saves(home: Home, answer: str) -> None:  # noqa: F811
+    """Anything added to a yes changes what it means."""
+    home.ai_does((ADJUST, {"name": "Bedside Lamp", "adjustment": "warmer"}))
+    await home.say("Make the bedside lamp warmer")
+    home.ai_does(reply="Okay.")
+    await home.say(answer)
+    assert not home.rules
+    if "turn off" in answer:
+        assert len(home.house.turn_off_calls) == 1
+
+
+async def test_vague_or_partial_requests_teach_nothing(home: Home) -> None:  # noqa: F811
+    """"The light" and a described lamp are no names, and half a request is no rule."""
+    call = (ADJUST, {"name": "Bedside Lamp", "adjustment": "warmer"})
+    for text in ("make the light warmer", "make the lamp next to the sofa warmer"):
+        home.ai_does(call)
+        assert await home.say(text, new=True) == "Did you mean the Bedside Lamp?"
+        speech = await home.say("yes")
+        assert "Should I" not in speech, text
+    home.ai_does((ADJUST, {"name": "Piano Lamp", "adjustment": "warmer"}), call)
+    await home.say("make the piano lamp and the reading lamp warmer", new=True)
+    speech = await home.say("yes")
+    assert "remember" not in speech

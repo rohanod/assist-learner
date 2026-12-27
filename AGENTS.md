@@ -1,6 +1,6 @@
-# Working on rohanod/assist-learner
+# Working on this fork
 
-A fork of Helpmeeters/assist-learner (`upstream`, for comparison and updates only). Push to `origin`. Keep the license and attribution. `README.md` describes the behavior, `TASK.md` the original brief.
+A fork of Helpmeeters/assist-learner (`upstream`, for comparison and updates only). Push to `origin`. Keep the license and attribution. `README.md` describes the behavior.
 
 Home Assistant custom integration in Python 3.14, plus two plain JavaScript files without a build step in `custom_components/assist_learner/frontend`. No bundler and no Lovelace resource.
 

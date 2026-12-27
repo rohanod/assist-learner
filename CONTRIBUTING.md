@@ -4,7 +4,7 @@ Thanks for helping. Bug reports, wording fixes, and pull requests are all welcom
 
 ## Reporting bugs
 
-Open an [issue](https://github.com/Helpmeeters/assist-learner/issues/new/choose) using the bug report form. The most useful things to include are:
+Open an [issue](https://github.com/rohanod/assist-learner/issues/new/choose) using the bug report form. The most useful things to include are:
 
 - Your Home Assistant version, and whether it's a beta.
 - Which LLM conversation agent you use.

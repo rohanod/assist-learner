@@ -202,6 +202,7 @@ const STATUS = {
   all: "All", on: "On", off: "Off", problem: "Needs attention", unused: "Not used in 90 days",
 };
 const SORTS = { recent: "Newest first", used: "Most used", name: "A to Z" };
+const TABS = ["commands", "names", "activity", "try"];
 const PAGE = 50;
 const DAY = 86400000;
 const VIEW_KEY = "assist-learner-panel";
@@ -235,6 +236,12 @@ class AssistLearnerPanel extends HTMLElement {
     } catch {
       // Defaults are fine.
     }
+    // Another version may have saved something this one doesn't know.
+    const view = this._view;
+    if (!TABS.includes(view.tab)) view.tab = "commands";
+    if (!(view.status in STATUS)) view.status = "all";
+    if (!(view.sort in SORTS)) view.sort = "recent";
+    if (!Array.isArray(view.closed)) view.closed = [];
   }
 
   set hass(hass) {
@@ -297,7 +304,9 @@ class AssistLearnerPanel extends HTMLElement {
   _update(update) {
     const { rules, ...rest } = update;
     this._data = { ...this._data, ...rest };
-    for (const id of rules?.gone ?? []) {
+    const sent = new Set(rules?.set.map((rule) => rule.id));
+    const gone = rules?.all ? [...this._rules.keys()].filter((id) => !sent.has(id)) : rules?.gone ?? [];
+    for (const id of gone) {
       this._rules.delete(id);
       this._open.delete(id);
       this._picked?.delete(id);
@@ -306,6 +315,10 @@ class AssistLearnerPanel extends HTMLElement {
       const open = this._open.get(rule.id);
       // An error about an old version doesn't apply to the new one.
       if (open?.error && !open.mode) open.error = null;
+      // Someone else changed the pattern that is being edited here. Keeping the old
+      // revision makes saving fail instead of undoing their change.
+      const old = this._rules.get(rule.id);
+      if (open?.mode === "edit" && old && old.sentence !== rule.sentence) open.rev ??= old.rev;
       this._rules.set(rule.id, rule);
     }
     this._draw();
@@ -352,7 +365,9 @@ class AssistLearnerPanel extends HTMLElement {
     this._drawBulk();
 
     if (!key) return;
-    const target = this.shadowRoot.querySelector(`[data-key="${CSS.escape(key)}"]`);
+    const find = (name) => this.shadowRoot.querySelector(`[data-key="${CSS.escape(name)}"]`);
+    // After a delete the row is gone, so go somewhere useful.
+    const target = find(key) ?? (focus ? find("search") : null);
     if (!target || target === this.shadowRoot.activeElement) return;
     target.focus({ preventScroll: !focus });
     if (caret !== null) target.setSelectionRange?.(caret, caret);
@@ -394,6 +409,11 @@ class AssistLearnerPanel extends HTMLElement {
       .sort(sorters[sort]);
 
     this._found = found.map((rule) => rule.id);
+    if (this._picked) {
+      // A live change can move a command out of view. It must not stay selected.
+      const visible = new Set(this._found);
+      for (const id of this._picked) if (!visible.has(id)) this._picked.delete(id);
+    }
     const groups = new Map(Object.keys(KINDS).map((kind) => [kind, []]));
     for (const rule of found) (groups.get(rule.kind) ?? groups.get("other")).push(rule);
     const problems = [...this._rules.values()].filter(statusMatches.problem).length;
@@ -416,7 +436,12 @@ class AssistLearnerPanel extends HTMLElement {
         this._select("sort", "Sort", SORTS),
         h("button", {
           class: "btn", "data-key": "select", "aria-pressed": String(Boolean(this._picked)),
-          onclick: () => { this._picked = this._picked ? null : new Set(); this._draw(); },
+          onclick: () => {
+            this._picked = this._picked ? null : new Set();
+            this._bulkDelete = false;
+            this._bulkError = null;
+            this._draw();
+          },
         }, this._picked ? "Done" : "Select")),
       h("section", { "aria-label": "Commands" }, this._rules.size === 0
         ? h("p", { class: "pad muted", style: "padding-top:16px" },
@@ -470,7 +495,7 @@ class AssistLearnerPanel extends HTMLElement {
       hint: "[word] is optional, (one|other) is a choice, and parts in braces stay as they are.",
       gone: "Delete this command? Assist will need AI for it again.",
       update: (change) => ({ type: `${API}/rule/update`, rule_id: rule.id, rev: rule.rev, ...change }),
-      edit: (text) => ({ sentence: text }),
+      edit: (text) => ({ sentence: text, rev: this._open.get(rule.id)?.rev ?? rule.rev }),
       remove: { type: `${API}/rule/delete`, rule_id: rule.id },
     });
   }
@@ -506,12 +531,13 @@ class AssistLearnerPanel extends HTMLElement {
           class: "btn", "data-key": "bulk-all", disabled: this._bulkBusy || !this._found.length,
           onclick: () => {
             this._picked = new Set(count === this._found.length ? [] : this._found);
+            this._bulkError = null;
             this._draw();
           },
         }, count === this._found.length && count ? "Select none" : `Select all ${this._found.length}`),
           button("Turn on", "bulk-on", () => run("enable")),
           button("Turn off", "bulk-off", () => run("disable")),
-          button("Delete", "bulk-delete", () => { this._bulkDelete = true; this._draw("bulk-no"); })]));
+          button("Delete", "bulk-delete", () => { this._bulkDelete = true; this._bulkError = null; this._draw("bulk-no"); })]));
   }
 
   // -- names -----------------------------------------------------------------
@@ -565,7 +591,7 @@ class AssistLearnerPanel extends HTMLElement {
       try {
         await this._hass.callWS(message);
         // Turning a row on or off leaves an open editor alone.
-        if (keep && open) change({ busy: false });
+        if (keep) change(open ? { busy: false } : null, `use-${id}`);
         else change(null, `open-${id}`);
       } catch (error) {
         change({ busy: false, error: error.message ?? String(error) });
@@ -574,6 +600,7 @@ class AssistLearnerPanel extends HTMLElement {
     const pick = () => {
       if (!this._picked.delete(id)) this._picked.add(id);
       this._bulkDelete = false;
+      this._bulkError = null;
       this._draw();
     };
     return h("li", { class: `row ${item.enabled ? "" : "off"} ${open ? "expanded" : ""}` },
@@ -618,7 +645,7 @@ class AssistLearnerPanel extends HTMLElement {
                 h("button", { class: "btn danger", disabled: open.busy, onclick: () => send(view.remove) }, "Delete"),
                 h("button", { class: "btn", "data-key": `keep-${id}`, onclick: () => change({ mode: null }, `delete-${id}`) }, "Keep")))
               : h("div", { class: "actions" },
-                h("button", { class: "btn", "data-key": `edit-${id}`, onclick: () => change({ mode: "edit", text: view.text }, `text-${id}`) }, "Edit"),
+                h("button", { class: "btn", "data-key": `edit-${id}`, onclick: () => change({ mode: "edit", text: view.text, rev: undefined }, `text-${id}`) }, "Edit"),
                 h("button", { class: "btn", "data-key": `delete-${id}`, onclick: () => change({ mode: "delete" }, `keep-${id}`) }, "Delete")),
           ]),
     );

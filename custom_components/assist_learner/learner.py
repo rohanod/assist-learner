@@ -350,17 +350,28 @@ class Learner:
             _LOGGER.error("A deleted command may still work: %s", result.file_error)
         return True
 
-    async def async_change_rules(self, rule_ids: list[str], change: str) -> int:
-        """Turn off, turn on or delete many rules with one export. Returns how many changed."""
-        changed = 0
-        for rule_id in rule_ids:
+    async def async_change_rules(self, rule_ids: list[str], change: str) -> str | None:
+        """Turn off, turn on or delete many rules with one export.
+
+        Returns why it didn't work. Then everything is as it was, because a command that
+        looks deleted but still runs would be worse.
+        """
+        before = {
+            rule_id: dict(entry) for rule_id in rule_ids if (entry := self.store.get(rule_id))
+        }
+        if not before:
+            return "Those commands are already gone."
+        for rule_id in before:
             if change == "delete":
-                changed += self.store.async_forget(rule_id)
+                self.store.async_forget(rule_id)
             else:
-                changed += self.store.async_set_enabled(rule_id, change == "enable")
-        if changed:
-            await self.async_export()
-        return changed
+                self.store.async_set_enabled(rule_id, change == "enable")
+        if (error := (await self.async_export()).file_error) is None:
+            return None
+        self.store.entries.update(before)
+        self.store.async_schedule_save()
+        self._notify()
+        return f"Nothing was changed, because the sentences file couldn't be written: {error}"
 
     @callback
     def async_learn_last(self) -> str | None:

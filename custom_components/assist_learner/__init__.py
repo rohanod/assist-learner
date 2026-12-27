@@ -24,7 +24,7 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.typing import ConfigType
-from . import websocket
+from . import panel, websocket
 from .adjust import INTENT_ADJUST_LIGHT, AdjustLightHandler
 from .const import (
     ATTR_CANDIDATE_ID,
@@ -113,6 +113,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         supports_response=SupportsResponse.OPTIONAL,
     )
     websocket.async_register(hass)
+    panel.async_register_commands(hass)
     await _async_register_card(hass)
     return True
 
@@ -189,6 +190,7 @@ async def async_setup_entry(
     await learner.async_start()
     entry.runtime_data = learner
     _async_retire_replay_agent(hass, entry)
+    await panel.async_register_panel(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_on_update))
     async_dispatcher_send(hass, SIGNAL_UPDATED)
@@ -207,6 +209,7 @@ async def async_unload_entry(
     """Stop learning. The exported sentences file is left in place."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
+        panel.async_remove_panel(hass)
         intent.async_remove(hass, REPLAY_INTENT)
         intent.async_remove(hass, INTENT_ADJUST_LIGHT)
         await entry.runtime_data.async_stop()

@@ -238,3 +238,8 @@ def readable(sentence: str, domain: str | None = None) -> str:
     text = text.replace("{color}", "any colour")
     text = re.sub(r"\{[^}]*\}", "any number", text)
     return " ".join(text.split())
+
+
+def placeholders(sentence: str) -> set[str]:
+    """The open parts of a template, such as {name}."""
+    return set(re.findall(r"\{[^{}]*\}", sentence))

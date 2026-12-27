@@ -112,7 +112,7 @@ def preview(hass: HomeAssistant, slots: dict[str, Any], domains: Iterable[str]) 
             name=slots.get("name"),
             area_name=slots.get("area"),
             floor_name=slots.get("floor"),
-            domains=set(domains),
+            domains=set(domains) or None,
             assistant=conversation.DOMAIN,
             allow_duplicate_names=True,
         ),

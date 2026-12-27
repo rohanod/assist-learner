@@ -8,11 +8,17 @@
           "threshold": "Agreeing runs before proposing",
           "extra_denylist": "Extra domains to never learn",
           "language": "Language",
-          "replay_enabled": "Also learn multi-step commands and scripts"
+          "replay_enabled": "Also learn multi-step commands and scripts",
+          "fallback_agent_id": "AI agent for commands that don't match",
+          "approval_devices": "Phones that may approve sensitive actions",
+          "sensitive_entities": "Other entities that need approval"
         },
         "data_description": {
           "threshold": "How many times the same wording must produce the same actions before you're asked to approve it.",
-          "replay_enabled": "Approved commands that do several things at once or run a script are replayed locally, like learned sentences. Your Assist pipeline and its agent stay as they are."
+          "replay_enabled": "Approved commands that do several things at once or run a script are replayed locally, like learned sentences. Your Assist pipeline and its agent stay as they are.",
+          "fallback_agent_id": "Asked once when no saved or built-in sentence matches. Leave empty to use the first one found.",
+          "approval_devices": "Locks, garages, gates, alarms, cameras and similar only run after a tap on one of these. Without a phone, they can't be controlled by Assist.",
+          "sensitive_entities": "Never learned, and only run after approval."
         }
       }
     },
@@ -31,10 +37,16 @@
           "threshold": "Agreeing runs before proposing",
           "extra_denylist": "Extra domains to never learn",
           "language": "Language",
-          "replay_enabled": "Also learn multi-step commands and scripts"
+          "replay_enabled": "Also learn multi-step commands and scripts",
+          "fallback_agent_id": "AI agent for commands that don't match",
+          "approval_devices": "Phones that may approve sensitive actions",
+          "sensitive_entities": "Other entities that need approval"
         },
         "data_description": {
-          "replay_enabled": "Approved commands that do several things at once or run a script are replayed locally, like learned sentences. Your Assist pipeline and its agent stay as they are."
+          "replay_enabled": "Approved commands that do several things at once or run a script are replayed locally, like learned sentences. Your Assist pipeline and its agent stay as they are.",
+          "fallback_agent_id": "Asked once when no saved or built-in sentence matches. Leave empty to use the first one found.",
+          "approval_devices": "Locks, garages, gates, alarms, cameras and similar only run after a tap on one of these. Without a phone, they can't be controlled by Assist.",
+          "sensitive_entities": "Never learned, and only run after approval."
         }
       }
     }
@@ -85,6 +97,11 @@
           "error": "Error"
         }
       }
+    },
+    "conversation": {
+      "local_first": {
+        "name": "Local-first Assist"
+      }
     }
   },
   "selector": {
@@ -112,22 +129,34 @@
       "name": "Approve",
       "description": "Approves a learned command and writes it to custom_sentences.",
       "fields": {
-        "candidate_id": {"name": "Candidate ID", "description": "ID of the learned command."},
-        "sentence": {"name": "Sentence", "description": "Optional replacement wording."}
+        "candidate_id": {
+          "name": "Candidate ID",
+          "description": "ID of the learned command."
+        },
+        "sentence": {
+          "name": "Sentence",
+          "description": "Optional replacement wording."
+        }
       }
     },
     "reject": {
       "name": "Reject",
       "description": "Rejects a learned command. Its wording is never proposed again.",
       "fields": {
-        "candidate_id": {"name": "Candidate ID", "description": "ID of the learned command."}
+        "candidate_id": {
+          "name": "Candidate ID",
+          "description": "ID of the learned command."
+        }
       }
     },
     "forget": {
       "name": "Forget",
       "description": "Deletes a learned command and removes it from custom_sentences.",
       "fields": {
-        "candidate_id": {"name": "Candidate ID", "description": "ID of the learned command."}
+        "candidate_id": {
+          "name": "Candidate ID",
+          "description": "ID of the learned command."
+        }
       }
     },
     "learn_last": {

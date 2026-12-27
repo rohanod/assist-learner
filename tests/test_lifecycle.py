@@ -127,7 +127,6 @@ async def test_config_flow_creates_entry(hass: HomeAssistant, house: House, fake
         DOMAIN, context={"source": config_entries.SOURCE_USER}
     )
     assert result["type"] is FlowResultType.FORM
-    assert "fallback_agent_id" not in result["data_schema"].schema
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_THRESHOLD: 3, CONF_REPLAY: True}

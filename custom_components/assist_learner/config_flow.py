@@ -11,12 +11,15 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import selector
+from homeassistant.helpers import entity_registry as er, selector
 
 from .const import (
+    CONF_APPROVAL_DEVICES,
     CONF_EXTRA_DENYLIST,
+    CONF_FALLBACK_AGENT,
     CONF_LANGUAGE,
     CONF_REPLAY,
+    CONF_SENSITIVE,
     CONF_THRESHOLD,
     DEFAULT_THRESHOLD,
     DOMAIN,
@@ -30,7 +33,15 @@ def _llm_agents(hass: HomeAssistant) -> list[str]:
     return [
         state.entity_id
         for state in hass.states.async_all("conversation")
-        if state.entity_id != HOME_ASSISTANT_AGENT
+        if state.entity_id not in (HOME_ASSISTANT_AGENT, *_own_agents(hass))
+    ]
+
+
+def _own_agents(hass: HomeAssistant) -> list[str]:
+    return [
+        entry.entity_id
+        for entry in er.async_get(hass).entities.values()
+        if entry.platform == DOMAIN and entry.domain == "conversation"
     ]
 
 
@@ -70,6 +81,34 @@ def _schema(hass: HomeAssistant, defaults: dict[str, Any]) -> vol.Schema:
         vol.Optional(
             CONF_LANGUAGE, default=defaults.get(CONF_LANGUAGE, hass.config.language)
         ): selector.LanguageSelector(),
+        vol.Optional(
+            CONF_FALLBACK_AGENT,
+            description={"suggested_value": defaults.get(CONF_FALLBACK_AGENT)},
+        ): selector.EntitySelector(
+            selector.EntitySelectorConfig(
+                domain="conversation", exclude_entities=[HOME_ASSISTANT_AGENT, *_own_agents(hass)]
+            )
+        ),
+        vol.Optional(
+            CONF_APPROVAL_DEVICES, default=defaults.get(CONF_APPROVAL_DEVICES, [])
+        ): selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=sorted(
+                    {
+                        *(
+                            service
+                            for service in hass.services.async_services_for_domain("notify")
+                            if service.startswith("mobile_app_")
+                        ),
+                        *defaults.get(CONF_APPROVAL_DEVICES, []),
+                    }
+                ),
+                multiple=True,
+            )
+        ),
+        vol.Optional(
+            CONF_SENSITIVE, default=defaults.get(CONF_SENSITIVE, [])
+        ): selector.EntitySelector(selector.EntitySelectorConfig(multiple=True)),
         vol.Optional(CONF_REPLAY, default=defaults.get(CONF_REPLAY, False)): bool,
     }
     return vol.Schema(schema)
@@ -90,6 +129,8 @@ def _placeholders(hass: HomeAssistant) -> dict[str, str]:
 def _clean(user_input: dict[str, Any]) -> dict[str, Any]:
     data = dict(user_input)
     data[CONF_THRESHOLD] = int(data[CONF_THRESHOLD])
+    # Left out of the form's answer when it's cleared.
+    data.setdefault(CONF_FALLBACK_AGENT, None)
     return data
 
 

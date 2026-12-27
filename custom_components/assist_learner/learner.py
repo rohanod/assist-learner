@@ -9,10 +9,11 @@ import uuid
 
 from homeassistant.components.conversation import ConversationInput
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
+    device_registry as dr,
     entity_registry as er,
     intent,
     issue_registry as ir,
@@ -21,7 +22,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
-from .aliases import add_alias, alias_problem
+from .aliases import add_alias, alias_problem, remove_alias
 from .approval import Approvals, Decision
 from .capture import ChatLogCapture
 from .const import (
@@ -51,7 +52,7 @@ from .const import (
 from .context_adapter import async_recognize, unsupported_reason
 from .eligibility import evaluate
 from .exporter import ExportResult, async_export
-from .generalize import Rule, opposite
+from .generalize import Rule, opposite, placeholders
 from .guard import Guard
 from .models import Exchange
 from .sensitive import sensitive_entities
@@ -377,6 +378,100 @@ class Learner:
         self.store.async_schedule_save()
         self._notify()
         return None
+
+    async def async_update_rule(
+        self, rule_id: str, rev: str | None, sentence: str | None, enabled: bool | None
+    ) -> str | None:
+        """Change a rule. Returns why it couldn't be, and then keeps the old one working."""
+        entry = self.store.get(rule_id)
+        if entry is None or entry["status"] != STATUS_APPROVED:
+            return "That command is already gone."
+        if entry.get("updated") != rev:
+            return "This command was changed somewhere else. Check it and try again."
+        before = dict(entry)
+        if sentence is not None and (sentence := " ".join(sentence.split())) != entry["sentence"]:
+            if placeholders(sentence) != placeholders(entry["sentence"]):
+                kept = ", ".join(sorted(placeholders(entry["sentence"]))) or "no { } parts"
+                return f"Keep the same parts in braces: {kept}."
+            entry["sentence"] = sentence
+            entry["user_sentence"] = False
+        if enabled is not None:
+            entry["enabled"] = enabled
+        entry["updated"] = dt_util.utcnow().isoformat()
+        entry["export_error"] = None
+
+        result = await self.async_export()
+        problem = result.file_error or result.errors.get(rule_id)
+        if problem is None and entry.get("enabled", True):
+            language = entry.get("language") or self.language
+            problem = await self.async_verify(entry, self._test_input(entry, language))
+        if problem is None:
+            self.store.async_schedule_save()
+            return None
+        entry.clear()
+        entry.update(before)
+        await self.async_export()
+        heard = entry.get("raw_text")
+        return f"Not saved, because “{heard}” would stop working: {problem}."
+
+    def _test_input(self, entry: dict[str, Any], language: str) -> ConversationInput:
+        """A request from the room the rule was learned in."""
+        device = next(
+            iter(dr.async_entries_for_area(dr.async_get(self.hass), entry.get("area_id") or "")),
+            None,
+        )
+        return ConversationInput(
+            text="",
+            context=Context(),
+            conversation_id=None,
+            device_id=device.id if device else None,
+            satellite_id=None,
+            language=language,
+            agent_id=self.agent_entity_id or "",
+        )
+
+    @callback
+    def async_update_alias(
+        self, alias_id: str, alias: str | None, enabled: bool | None
+    ) -> str | None:
+        """Rename an alias or turn it on or off. Returns why it couldn't be."""
+        item = self.store.data["aliases"].get(alias_id)
+        if item is None:
+            return "That name is already gone."
+        entity_id, old = item["entity_id"], item["alias"]
+        new = " ".join(alias.split()) if alias else old
+        on = item["enabled"] if enabled is None else enabled
+        if on and (new != old or not item["enabled"]):
+            ignore = old if item["enabled"] else None
+            if problem := alias_problem(self.hass, entity_id, new, ignore=ignore):
+                return problem
+        if item["enabled"] and (new != old or not on):
+            remove_alias(self.hass, entity_id, old)
+        if on and (new != old or not item["enabled"]) and not add_alias(self.hass, entity_id, new):
+            if item["enabled"]:
+                add_alias(self.hass, entity_id, old)
+            return "Home Assistant couldn't save that name, because the entity is gone."
+        item.update(alias=new, enabled=on)
+        self.store.async_schedule_save()
+        self._notify()
+        return None
+
+    @callback
+    def async_delete_alias(self, alias_id: str) -> bool:
+        """Delete an alias here and from the entity."""
+        if (item := self.store.data["aliases"].pop(alias_id, None)) is None:
+            return False
+        if item["enabled"]:
+            remove_alias(self.hass, item["entity_id"], item["alias"])
+        self.store.async_schedule_save()
+        self._notify()
+        return True
+
+    @callback
+    def async_clear_history(self) -> None:
+        """Forget what was said."""
+        self.store.async_clear_history()
+        self._notify()
 
     async def async_save_rule(
         self, rules: list[Rule], user_input: ConversationInput

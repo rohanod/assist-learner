@@ -171,3 +171,17 @@ def snapshot_turn(hass: HomeAssistant, chat_log: Any, user_text: str) -> TurnSna
     except AttributeError as err:
         raise ContextAdapterError(f"chat log content shape changed: {err}") from err
     return snapshot
+
+
+async def async_recognize(
+    hass: HomeAssistant, user_input: Any, *, strict: bool = False
+) -> list[Any]:
+    """Match a sentence without running it. Best match first."""
+    from homeassistant.components.conversation import async_get_agent  # noqa: PLC0415
+
+    agent = async_get_agent(hass)
+    if hasattr(agent, "async_recognize_intents"):
+        return await agent.async_recognize_intents(user_input, strict_intents_only=strict)
+    # Before 2026.12.
+    result = await agent.async_recognize_intent(user_input, strict_intents_only=strict)
+    return [result] if result is not None else []

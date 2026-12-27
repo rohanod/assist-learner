@@ -113,6 +113,10 @@ _raw_slots: ContextVar[dict[str, Any] | None] = ContextVar("assist_learner_slots
 # Set only while an approved action runs, to the entities the phone was shown.
 _approved: ContextVar[frozenset[str] | None] = ContextVar("assist_learner_approved", default=None)
 
+# Set while an action runs. A script or saved command may start further ones, which
+# are part of it: they still need approval, but aren't a new request.
+_inside: ContextVar[bool] = ContextVar("assist_learner_inside", default=False)
+
 
 def _refuse(intent_obj: intent.Intent, text: str) -> intent.IntentResponse:
     # FAILED_TO_HANDLE is final: the caller won't hand the request to another agent.
@@ -175,7 +179,7 @@ class Guard:
         options: Callable[[], dict[str, Any]],
         agent_id: Callable[[], str | None],
         run_background: Callable[[Awaitable[None], str], asyncio.Task],
-        on_outcome: Callable[[Decision | None, str, str | None], Awaitable[None]],
+        on_outcome: Callable[[Decision, str, str | None, str | None], Awaitable[None]],
     ) -> None:
         """Initialize. `options` returns {"devices": [...], "extra": [...]}."""
         self._hass = hass
@@ -187,6 +191,13 @@ class Guard:
         self._undo: dict[int, tuple[Any, tuple[str, ...]]] = {}
         self._waiting: asyncio.Task | None = None
         self._waiting_for: str | None = None
+        # From here on the action is running and can't be withdrawn.
+        self._running = False
+
+    @property
+    def waiting(self) -> bool:
+        """Whether an approval request is open."""
+        return self._waiting is not None and not self._waiting.done()
 
     # -- installing ---------------------------------------------------------
 
@@ -318,7 +329,11 @@ class Guard:
             try:
                 if isinstance(tool, llm.ActionTool):
                     return await self._async_script(tool, call, tool_input, llm_context)
-                if current_turn.get() and (agent_id := self._agent_id()):
+                if (
+                    current_turn.get()
+                    and hasattr(llm_context, "agent_id")
+                    and (agent_id := self._agent_id())
+                ):
                     # A delayed command must come back through our agent.
                     llm_context = dataclasses.replace(llm_context, agent_id=agent_id)
                 if isinstance(tool, llm.IntentTool) or tool.annotations.read_only:
@@ -407,7 +422,7 @@ class Guard:
             return await dispatch(states)
 
         turn = current_turn.get()
-        if turn is None:
+        if turn is None or _inside.get():
             if held := self._hold_if_sensitive(intent_obj, states, dispatch, rematch, reason):
                 return held
             return await dispatch(states)
@@ -443,7 +458,7 @@ class Guard:
         )
         if key in turn.seen:
             return turn.seen[key]
-        if held := self._hold_if_sensitive(intent_obj, states, dispatch, rematch, reason, turn):
+        if held := self._hold_if_sensitive(intent_obj, states, dispatch, rematch, reason):
             turn.seen[key] = held
             return held
 
@@ -455,12 +470,15 @@ class Guard:
             "unknown",
         )
         turn.actions.append(action)
+        token = _inside.set(True)
         try:
             response = await dispatch(states)
         except intent.IntentError:
             # Some targets may have changed before the error.
             action.status = "unknown" if len(states) > 1 else "failed"
             raise
+        finally:
+            _inside.reset(token)
         if response.response_type is intent.IntentResponseType.ERROR:
             action.status = "failed"
         else:
@@ -479,6 +497,12 @@ class Guard:
     ) -> intent.IntentResponse | None:
         """Hold a target the user didn't name, and turn down guessed absolutes."""
         text = normalize_text(turn.text)
+        if intent_obj.intent_type.startswith("script__"):
+            # Its arguments can't be carried over to an answer, so ask for a new request.
+            if states and not tg.is_mentioned(self._hass, states[0].entity_id, text):
+                turn.notice = f"If you want me to run {states[0].name}, please say its name."
+                return _refuse(intent_obj, turn.notice)
+            return None
         if (
             intent_obj.intent_type == "HassLightSet"
             and _RELATIVE.search(text)
@@ -526,7 +550,7 @@ class Guard:
     # -- holding ------------------------------------------------------------
 
     def _hold_if_sensitive(
-        self, intent_obj, states, dispatch, rematch, reason, turn: Turn | None = None
+        self, intent_obj, states, dispatch, rematch, reason
     ) -> intent.IntentResponse | None:
         """Start an approval and return what to say, or None for an ordinary action."""
         extra = self._extra
@@ -540,7 +564,7 @@ class Guard:
         slots = _slot_values(raw if raw is not None else intent_obj.slots)
         summary = describe(self._hass, intent_obj.intent_type, slots, ids) or intent_obj.intent_type
         devices = self._options().get("devices") or []
-        if self._waiting and not self._waiting.done():
+        if self.waiting:
             text = f"I'm still waiting for approval to {_lower(self._waiting_for)}. Nothing else was done."
         elif not self._approvals.async_available(devices):
             text = (
@@ -553,6 +577,7 @@ class Guard:
             )
             shown = summary + (f". Asked from {area.name}" if area else "")
             self._waiting_for = summary
+            self._running = False
             self._waiting = self._run_background(
                 self._async_approve_and_run(
                     intent_obj, frozenset(ids), dispatch, rematch, shown, summary, devices, reason
@@ -560,7 +585,7 @@ class Guard:
                 f"{DOMAIN} approval",
             )
             text = f"Approve it on your phone or watch to {_lower(summary)}. You have 30 seconds."
-        if turn:
+        if turn := current_turn.get():
             turn.notice = text
             turn.sensitive = True
         return _refuse(intent_obj, text)
@@ -570,6 +595,7 @@ class Guard:
     ) -> None:
         # This task outlives the turn that asked.
         current_turn.set(None)
+        _inside.set(False)
         decision = await self._approvals.async_request(devices, shown)
         error: str | None = None
         if decision is Decision.APPROVED:
@@ -583,6 +609,7 @@ class Guard:
                 error = "the account that asked is no longer active"
             else:
                 _approved.set(ids)
+                self._running = True
                 try:
                     response = await dispatch(states)
                     if response.response_type is intent.IntentResponseType.ERROR:
@@ -593,12 +620,12 @@ class Guard:
                     _LOGGER.warning("Approved action failed: %s", err)
                     error = "it failed, or didn't finish"
         _LOGGER.info("Approval for %r (%s): %s", summary, reason, decision)
-        await self._on_outcome(decision, summary, error)
+        await self._on_outcome(decision, summary, error, intent_obj.satellite_id)
 
     @callback
     def async_cancel_approval(self) -> str | None:
         """Withdraw the waiting approval. Returns what it was for."""
-        if self._waiting is None or self._waiting.done() or _approved.get() is not None:
+        if not self.waiting or self._running:
             return None
         self._waiting.cancel()
         return self._waiting_for

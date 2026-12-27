@@ -25,6 +25,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.typing import ConfigType
 from . import websocket
+from .adjust import INTENT_ADJUST_LIGHT, AdjustLightHandler
 from .const import (
     ATTR_CANDIDATE_ID,
     ATTR_SENTENCE,
@@ -49,7 +50,7 @@ type AssistLearnerConfigEntry = ConfigEntry[Learner]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-PLATFORMS = [Platform.SENSOR]
+PLATFORMS = [Platform.CONVERSATION, Platform.SENSOR]
 
 _ID_SCHEMA = vol.Schema({vol.Required(ATTR_CANDIDATE_ID): cv.string})
 _APPROVE_SCHEMA = _ID_SCHEMA.extend({vol.Optional(ATTR_SENTENCE): cv.string})
@@ -182,8 +183,9 @@ async def async_setup_entry(
 ) -> bool:
     """Start learning."""
     learner = Learner(hass, entry)
-    if learner.replay:
-        intent.async_register(hass, ReplayIntentHandler(learner))
+    # Before the guard starts, so both are checked like any other handler.
+    intent.async_register(hass, ReplayIntentHandler(learner))
+    intent.async_register(hass, AdjustLightHandler())
     await learner.async_start()
     entry.runtime_data = learner
     _async_retire_replay_agent(hass, entry)
@@ -206,6 +208,7 @@ async def async_unload_entry(
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         intent.async_remove(hass, REPLAY_INTENT)
+        intent.async_remove(hass, INTENT_ADJUST_LIGHT)
         await entry.runtime_data.async_stop()
         async_dispatcher_send(hass, SIGNAL_UPDATED)
     return unloaded

@@ -9,6 +9,8 @@ test = [
   "hassil==3.12.1",
   "home-assistant-intents==2026.8.28",
   "gazetteer-matcher==1.1.0",
+  # Not pinned by the harness, and newer ones break its fixtures.
+  "habluetooth==7.1.2",
 ]
 
 [tool.pytest.ini_options]

@@ -11,6 +11,7 @@ from homeassistant.helpers import area_registry as ar, intent
 
 from .denylist import blocked_entities
 from .models import CapturedCall, Exchange
+from .sensitive import sensitive_entities
 from .normalize import NormalizationError, check_utterance, contains_phrase, is_number
 
 # Tool arg -> hassil range list. Only these numbers can become sentence slots.
@@ -184,8 +185,11 @@ def evaluate(
         entities.extend(call_entities)
         kinds.append(kind or "")
 
-    if blocked := blocked_entities(hass, entities, extra_denylist):
-        return _reject(f"targets denylisted entities: {', '.join(sorted(blocked))}")
+    blocked = sorted(
+        {*blocked_entities(hass, entities, extra_denylist), *sensitive_entities(hass, entities)}
+    )
+    if blocked:
+        return _reject(f"targets denylisted entities: {', '.join(blocked)}")
 
     try:
         text = check_utterance(exchange.text)

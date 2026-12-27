@@ -11,8 +11,13 @@ CONF_THRESHOLD: Final = "threshold"
 CONF_EXTRA_DENYLIST: Final = "extra_denylist"
 CONF_LANGUAGE: Final = "language"
 CONF_REPLAY: Final = "replay_enabled"
-# Only read to point people at the pipeline agent they used before replay moved local.
+# The AI agent asked when no local sentence matches.
 CONF_FALLBACK_AGENT: Final = "fallback_agent_id"
+
+# notify services of the phones that may approve sensitive actions.
+CONF_APPROVAL_DEVICES: Final = "approval_devices"
+# Extra entities that need approval and are never learned.
+CONF_SENSITIVE: Final = "sensitive_entities"
 
 DEFAULT_THRESHOLD: Final = 2
 
@@ -47,6 +52,9 @@ DECISION_DEFER: Final = "defer"
 DECISIONS: Final = (DECISION_APPROVE, DECISION_REJECT, DECISION_DEFER)
 
 CARD_FILENAME: Final = "assist-learner-card.js"
+PANEL_FILENAME: Final = "assist-learner-panel.js"
+PANEL_URL: Final = f"/{DOMAIN}/{PANEL_FILENAME}"
+PANEL_PATH: Final = "assist-learner"
 CARD_URL: Final = f"/{DOMAIN}/{CARD_FILENAME}"
 
 STATUS_CANDIDATE: Final = "candidate"

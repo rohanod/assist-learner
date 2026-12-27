@@ -161,6 +161,11 @@ class Approvals:
                     eager_start=False,
                 )
 
+    async def async_tell(self, devices: Iterable[str], message: str) -> None:
+        """Tell the approval devices how a request ended."""
+        for device in self.async_available(devices):
+            await self._async_send(device, {"message": message})
+
     async def _async_send(self, device: str, data: dict) -> bool:
         try:
             await self._hass.services.async_call("notify", device, data, blocking=True)

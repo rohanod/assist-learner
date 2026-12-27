@@ -98,6 +98,10 @@ async def test_rejections(hass: HomeAssistant, house: House, kwargs, reason) -> 
 
 async def test_script_is_replay_only(hass: HomeAssistant, house: House) -> None:
     """Scripts can't become sentences."""
+    sequence = [{"action": "light.turn_off", "target": {"entity_id": "light.kitchen_ceiling"}}]
+    assert await async_setup_component(
+        hass, "script", {"script": {"good_night": {"sequence": sequence}}}
+    )
     result = evaluate(
         hass,
         exchange(

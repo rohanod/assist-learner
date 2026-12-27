@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
 
@@ -22,9 +23,14 @@ from .const import (
     SENTENCES_FILENAME,
     STATUS_APPROVED,
 )
+from .normalize import normalize_text
 from .store import LearnerStore
+from .targets import entity_names, exposed_states
 
 _LOGGER = logging.getLogger(__name__)
+
+# Slot list -> (name, domain, entity or area id).
+type SlotNames = dict[str, list[tuple[str, str | None, str]]]
 
 # The default agent tags custom sentences with this metadata key and prefers them.
 HASS_CUSTOM_SENTENCE = "hass_custom_sentence"
@@ -42,6 +48,8 @@ class ExportResult:
     exported: list[str] = field(default_factory=list)
     errors: dict[str, str] = field(default_factory=dict)
     file_error: str | None = None
+    # What each written file held before, so a bad write can be taken back.
+    previous: dict[Path, str | None] = field(default_factory=dict)
 
 
 class ExportValidationError(Exception):
@@ -65,7 +73,8 @@ def is_exportable(entry: dict[str, Any], replay: bool) -> bool:
     """Approved, not stale, and either a plain sentence or replay is enabled."""
     return (
         entry["status"] == STATUS_APPROVED
-        and (replay or not entry.get("replay_only"))
+        and entry.get("enabled", True)
+        and (replay or entry.get("origin") == "voice" or not entry.get("replay_only"))
         and not entry.get("stale")
     )
 
@@ -106,8 +115,14 @@ def build_block(
             block["slots"] = dict(call["slots"])
             if response := _response_key(intent_type, block["slots"], responses or {}):
                 block["response"] = response
+    context: dict[str, Any] = {}
     if entry.get("room_relative"):
-        block["requires_context"] = {"area": {"slot": True}}
+        context["area"] = {"slot": True}
+    if "{name}" in entry["sentence"] and entry.get("domain"):
+        # Keeps "make {name} warmer" to lights.
+        context["domain"] = entry["domain"]
+    if context:
+        block["requires_context"] = context
     block["metadata"] = {METADATA_KEY: entry["id"]}
     return intent_type, block
 
@@ -191,7 +206,7 @@ class _Validator:
         self,
         variant: str,
         other_docs: list[dict[str, Any]],
-        names: dict[str, list[str]],
+        names: SlotNames,
         area_names: dict[str, str],
     ) -> None:
         from hassil.intents import TextSlotList  # noqa: PLC0415
@@ -202,10 +217,15 @@ class _Validator:
         self.responses: dict[str, Any] = (self.builtin.get("responses") or {}).get("intents") or {}
         self.other_docs = [_tag_custom(doc) for doc in other_docs]
         self.slot_lists = {
-            key: TextSlotList.from_strings(values, allow_template=False)
+            key: TextSlotList.from_tuples(
+                [(name, name, {"domain": domain} if domain else {}) for name, domain, _ in values],
+                allow_template=False,
+            )
             for key, values in names.items()
         }
+        self.names = names
         self.area_names = area_names
+        self._existing: Any = None
 
     def _base(self) -> dict[str, Any]:
         base = json.loads(json.dumps(self.builtin))
@@ -230,6 +250,47 @@ class _Validator:
             raise ExportValidationError(f"sentences don't parse: {err}") from err
         return intents
 
+    def _existing_intents(self) -> Any:
+        """Everything except our own sentences. Slow to build, so only once."""
+        if self._existing is None:
+            self._existing = self._intents(None)
+        return self._existing
+
+    def sample(self, entry: dict[str, Any]) -> tuple[str, dict[str, str]] | None:
+        """Return a wording that must match, and the names it must resolve to.
+
+        A general rule outlives the lamp it was learned with, so its wording is
+        filled in with that lamp's current name, or else with any other one.
+        """
+        if not entry.get("general"):
+            return entry["raw_text"], {}
+        text, expect = entry["sample"], {}
+        for key, original in (entry.get("expect") or {}).items():
+            choices = [
+                (name, entity_id)
+                for name, domain, entity_id in self.names[key]
+                if key == "area" or not entry.get("domain") or domain == entry["domain"]
+            ]
+            if not choices:
+                return None
+            name = next(
+                (n for n, _ in choices if normalize_text(n) == original),
+                next((n for n, e in choices if e in entry["entities"]), choices[0][0]),
+            )
+            text = text.replace(f"{{{key}}}", normalize_text(name))
+            expect[key] = name
+        return text, expect
+
+    def _matches(self, entry: dict[str, Any], intents: Any) -> bool:
+        if (sample := self.sample(entry)) is None:
+            return True
+        text, expect = sample
+        result = _recognize(text, intents, self.slot_lists, self._context(entry), self.variant)
+        if result is None or (result.intent_metadata or {}).get(METADATA_KEY) != entry["id"]:
+            return False
+        found = {key: str(entity.value).casefold() for key, entity in result.entities.items()}
+        return all(found.get(key) == value.casefold() for key, value in expect.items())
+
     def _context(self, entry: dict[str, Any]) -> dict[str, Any] | None:
         area_name = self.area_names.get(entry.get("area_id") or "")
         if not area_name:
@@ -244,21 +305,40 @@ class _Validator:
             raise ExportValidationError("room-relative entry has no source area")
 
         # Shadowing: if existing sentences already match, ours would override them.
-        if not entry.get("user_sentence"):
+        if not entry.get("user_sentence") and (sample := self.sample(entry)) is not None:
             existing = _recognize(
-                entry["raw_text"], self._intents(None), self.slot_lists, context, self.variant
+                sample[0], self._existing_intents(), self.slot_lists, context, self.variant
             )
             if existing is not None and not existing.unmatched_entities:
                 raise ExportValidationError(
                     f"an existing sentence already handles it ({existing.intent.name})"
                 )
+            self._check_reach(entry, intent_type, context)
 
         intents = self._intents(own)
         if entry.get("user_sentence"):
             return
-        result = _recognize(entry["raw_text"], intents, self.slot_lists, context, self.variant)
-        if result is None or (result.intent_metadata or {}).get(METADATA_KEY) != entry["id"]:
+        if not self._matches(entry, intents):
             raise ExportValidationError("the sentence does not recognize its own utterance")
+
+    def _check_reach(
+        self, entry: dict[str, Any], intent_type: str, context: dict[str, Any] | None
+    ) -> None:
+        """Refuse a wide rule that would take over sentences with another meaning."""
+        if not entry.get("general") or (sample := self.sample(entry)) is None:
+            return
+        for text in _wordings(entry["sentence"], sample[1]):
+            other = _recognize(
+                text, self._existing_intents(), self.slot_lists, context, self.variant
+            )
+            if (
+                other is not None
+                and not other.unmatched_entities
+                and other.intent.name != intent_type
+            ):
+                raise ExportValidationError(
+                    f"“{text}” already means something else ({other.intent.name})"
+                )
 
     def check_file(self, doc: dict[str, Any], entries: list[dict[str, Any]]) -> None:
         """Validate the whole file merged with everything else."""
@@ -266,13 +346,25 @@ class _Validator:
         for entry in entries:
             if entry.get("user_sentence"):
                 continue
-            result = _recognize(
-                entry["raw_text"], intents, self.slot_lists, self._context(entry), self.variant
-            )
-            if result is None or (result.intent_metadata or {}).get(METADATA_KEY) != entry["id"]:
+            if not self._matches(entry, intents):
                 raise ExportValidationError(
                     f"entry {entry['id']} no longer recognizes in the merged file"
                 )
+
+
+def _wordings(sentence: str, names: dict[str, str], limit: int = 24) -> list[str]:
+    """Spell out a generated template. It only has flat groups, so this stays small."""
+    texts = [sentence]
+    for group in re.findall(r"\[[^\[\]]*\]|\([^()]*\)", sentence):
+        options = group[1:-1].split("|") + ([""] if group[0] == "[" else [])
+        texts = [text.replace(group, option, 1) for text in texts for option in options]
+    filled = []
+    for text in texts[:limit]:
+        for key, name in names.items():
+            text = text.replace(f"{{{key}}}", normalize_text(name))
+        text = text.replace("{color}", "red")
+        filled.append(" ".join(re.sub(r"\{[^}]*\}", "50", text).split()))
+    return filled
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -287,17 +379,23 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
-def _slot_names(hass: HomeAssistant) -> tuple[dict[str, list[str]], dict[str, str]]:
-    area_reg = ar.async_get(hass)
-    areas: list[str] = []
+def _slot_names(hass: HomeAssistant) -> tuple[SlotNames, dict[str, str]]:
+    """Return the names the default agent will match: exposed entities, rooms and floors."""
+    areas: list[tuple[str, str | None, str]] = []
     area_names: dict[str, str] = {}
-    for area in area_reg.async_list_areas():
+    for area in ar.async_get(hass).async_list_areas():
         area_names[area.id] = area.name
-        areas.extend([area.name, *(area.aliases or ())])
-    floors: list[str] = []
-    for floor in fr.async_get(hass).async_list_floors():
-        floors.extend([floor.name, *(floor.aliases or ())])
-    names = [state.name for state in hass.states.async_all() if state.name]
+        areas.extend((name, None, area.id) for name in (area.name, *(area.aliases or ())))
+    floors = [
+        (name, None, floor.floor_id)
+        for floor in fr.async_get(hass).async_list_floors()
+        for name in (floor.name, *(floor.aliases or ()))
+    ]
+    names = [
+        (name, state.domain, state.entity_id)
+        for state in exposed_states(hass)
+        for name in entity_names(hass, state.entity_id)
+    ]
     return {"name": names, "area": areas, "floor": floors}, area_names
 
 
@@ -320,13 +418,12 @@ def _plan_variant(
             kept.append((intent_type, block))
             continue
         entry = known.get(entry_id)
-        if entry is None:
+        if entry is None or not is_exportable(entry, replay):
+            # Off means off, also for a block that was edited by hand.
             continue
         if entry.get("export_hash") and block_hash(intent_type, block) != entry["export_hash"]:
             # Hand-edited: never rewrite it.
             kept.append((intent_type, block))
-            handled.add(entry_id)
-        elif not is_exportable(entry, replay):
             handled.add(entry_id)
 
     hashes: dict[str, str] = {}
@@ -369,7 +466,7 @@ def _export_variant_sync(
     entries: list[dict[str, Any]],
     known: dict[str, dict[str, Any]],
     other_docs_dir: Path,
-    names: dict[str, list[str]],
+    names: SlotNames,
     area_names: dict[str, str],
     result: ExportResult,
     replay: bool,
@@ -383,7 +480,16 @@ def _export_variant_sync(
     if current == text or (current is None and not doc["intents"]):
         return exported, hashes, False
     _write_atomic(path, text)
+    result.previous[path] = current
     return exported, hashes, True
+
+
+def _restore_sync(previous: dict[Path, str | None]) -> None:
+    for path, text in previous.items():
+        if text is None:
+            path.unlink(missing_ok=True)
+        else:
+            _write_atomic(path, text)
 
 
 async def async_export(
@@ -449,5 +555,11 @@ async def async_export(
     )
 
     if wrote_any:
-        await hass.services.async_call("conversation", "reload", {}, blocking=True)
+        try:
+            await hass.services.async_call("conversation", "reload", {}, blocking=True)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.exception("Reloading sentences failed, so the old file is back")
+            await hass.async_add_executor_job(_restore_sync, result.previous)
+            await hass.services.async_call("conversation", "reload", {}, blocking=True)
+            result.file_error = f"reload failed: {err}"
     return result

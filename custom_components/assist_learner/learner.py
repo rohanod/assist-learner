@@ -1,12 +1,16 @@
 """Coordinates capture, the candidate store, review, and export."""
 
 import asyncio
+import dataclasses
 from datetime import datetime
 import logging
 from typing import Any
+import uuid
 
+from homeassistant.components.conversation import ConversationInput
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     area_registry as ar,
     entity_registry as er,
@@ -17,8 +21,14 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
+from .aliases import add_alias, alias_problem
+from .approval import Approvals, Decision
 from .capture import ChatLogCapture
 from .const import (
+    CONF_APPROVAL_DEVICES,
+    CONF_FALLBACK_AGENT,
+    CONF_SENSITIVE,
+    METADATA_KEY,
     CONF_EXTRA_DENYLIST,
     CONF_LANGUAGE,
     CONF_REPLAY,
@@ -38,16 +48,20 @@ from .const import (
     WATCHDOG_INTERVAL,
     WATCHDOG_WINDOW,
 )
-from .context_adapter import unsupported_reason
+from .context_adapter import async_recognize, unsupported_reason
 from .eligibility import evaluate
 from .exporter import ExportResult, async_export
+from .generalize import Rule, opposite
+from .guard import Guard
 from .models import Exchange
+from .sensitive import sensitive_entities
 from .store import LearnerStore
+from .targets import preview, request_area
 
 _LOGGER = logging.getLogger(__name__)
 
 _ENTITY_CHANGES_THAT_STALE = frozenset(
-    {"entity_id", "name", "aliases", "area_id", "device_id", "disabled_by"}
+    {"entity_id", "name", "area_id", "device_id", "disabled_by"}
 )
 
 
@@ -69,6 +83,18 @@ class Learner:
         self.last_tool_exchange: datetime | None = None
         self.last_rejection: dict[str, Any] | None = None
         self._export_lock = asyncio.Lock()
+        # Conversations our own agent took part in. It asks for consent itself.
+        self.handled: set[str] = set()
+        self.agent_entity_id: str | None = None
+        self.approvals = Approvals(hass)
+        self.guard = Guard(
+            hass,
+            self.approvals,
+            lambda: {"devices": self.options.get(CONF_APPROVAL_DEVICES), "extra": self.sensitive},
+            lambda: self.agent_entity_id,
+            lambda coro, name: entry.async_create_background_task(hass, coro, name),
+            self._on_approval_outcome,
+        )
         self._unsubs: list[CALLBACK_TYPE] = []
 
     @property
@@ -92,6 +118,33 @@ class Learner:
         return bool(self.options.get(CONF_REPLAY))
 
     @property
+    def sensitive(self) -> list[str]:
+        """Entities and domains the user marked as sensitive."""
+        return [
+            *(self.options.get(CONF_SENSITIVE) or ()),
+            *(self.options.get(CONF_EXTRA_DENYLIST) or ()),
+        ]
+
+    @callback
+    def is_sensitive(self, entity_ids: list[str]) -> bool:
+        """Whether any of these must never be part of a rule."""
+        return bool(sensitive_entities(self.hass, entity_ids, self.sensitive))
+
+    @property
+    def ai_agent(self) -> str | None:
+        """The agent that is asked when nothing matches locally."""
+        if chosen := self.options.get(CONF_FALLBACK_AGENT):
+            return chosen
+        return next(
+            (
+                entity_id
+                for entity_id in sorted(self.hass.states.async_entity_ids("conversation"))
+                if entity_id not in ("conversation.home_assistant", self.agent_entity_id)
+            ),
+            None,
+        )
+
+    @property
     def last_error(self) -> str | None:
         """Most recent error from any stage."""
         if self.capture_paused:
@@ -103,6 +156,8 @@ class Learner:
     async def async_start(self) -> None:
         """Load state and begin capturing."""
         await self.store.async_load()
+        self._unsubs.append(self.approvals.async_start())
+        self._unsubs.append(self.guard.async_start())
 
         if reason := unsupported_reason():
             self._pause(reason)
@@ -167,10 +222,13 @@ class Learner:
 
     @callback
     def _on_exchange(self, exchange: Exchange) -> None:
+        if exchange.conversation_id in self.handled:
+            self.handled.discard(exchange.conversation_id)
+            return
         if any(not call.external for call in exchange.calls):
             self.last_tool_exchange = dt_util.utcnow()
         evaluation = evaluate(
-            self.hass, exchange, self.options.get(CONF_EXTRA_DENYLIST, [])
+            self.hass, exchange, self.sensitive
         )
         if not evaluation.eligible:
             _LOGGER.debug(
@@ -294,6 +352,105 @@ class Learner:
         self._notify()
         return entry_id
 
+    @callback
+    def async_log(self, **event: Any) -> None:
+        """Record how a request was handled."""
+        self.store.async_log(**event)
+        self._notify()
+
+    @callback
+    def async_save_alias(self, entity_id: str, alias: str) -> str | None:
+        """Save a second name in Home Assistant. Returns why it couldn't be saved."""
+        # Checked again, because names may have changed since the question.
+        if problem := alias_problem(self.hass, entity_id, alias):
+            return problem
+        if not add_alias(self.hass, entity_id, alias):
+            return f"Home Assistant didn't keep “{alias}”."
+        alias_id = uuid.uuid4().hex[:12]
+        self.store.data["aliases"][alias_id] = {
+            "id": alias_id,
+            "entity_id": entity_id,
+            "alias": alias,
+            "enabled": True,
+            "created": dt_util.utcnow().isoformat(),
+        }
+        self.store.async_schedule_save()
+        self._notify()
+        return None
+
+    async def async_save_rule(
+        self, rules: list[Rule], user_input: ConversationInput
+    ) -> Rule | None:
+        """Save the widest version that really works. Returns it, or None if none did."""
+        for rule in rules:
+            if not await self._async_try_rule(rule, user_input):
+                continue
+            if other := opposite(rule):
+                await self._async_try_rule(other, user_input)
+            await self.store.async_save_now()
+            return rule
+        return None
+
+    async def _async_try_rule(self, rule: Rule, user_input: ConversationInput) -> bool:
+        if self.is_sensitive(rule.entities):
+            return False
+        area = request_area(self.hass, user_input.device_id, user_input.satellite_id)
+        entry = self.store.async_add_rule(rule, user_input.language, area.id if area else None)
+        result = await self.async_export()
+        problem = result.file_error or result.errors.get(entry["id"])
+        if problem is None and entry["id"] in result.exported:
+            problem = await self.async_verify(entry, user_input)
+        if problem is None:
+            return True
+        _LOGGER.debug("Not keeping %r: %s", rule.sentence, problem)
+        self.store.async_forget(entry["id"])
+        await self.async_export()
+        return False
+
+    async def async_verify(
+        self, entry: dict[str, Any], user_input: ConversationInput
+    ) -> str | None:
+        """Check the original wording against Home Assistant itself, without running it."""
+        found = await async_recognize(
+            self.hass, dataclasses.replace(user_input, text=entry["raw_text"]), strict=True
+        )
+        if not found or (found[0].intent_metadata or {}).get(METADATA_KEY) != entry["id"]:
+            return "Home Assistant doesn't match the original wording to it"
+        if entry.get("replay_only"):
+            return None
+        slots = {name: value.value for name, value in found[0].entities.items()}
+        domains = {entity_id.partition(".")[0] for entity_id in entry["entities"]}
+        targets = {state.entity_id for state in preview(self.hass, slots, domains)}
+        if targets != set(entry["entities"]):
+            return "it would reach other devices than the original request did"
+        return None
+
+    async def _on_approval_outcome(
+        self, decision: Decision, summary: str, error: str | None, satellite_id: str | None
+    ) -> None:
+        """Say how an approval ended, on the phone if it matters and in the room if possible."""
+        text = {
+            Decision.APPROVED: f"Not done: {summary}. Reason: {error}." if error else f"Done: {summary}.",
+            Decision.DENIED: f"Denied, so nothing was done: {summary}.",
+            Decision.EXPIRED: f"Not approved in time, so nothing was done: {summary}.",
+            Decision.UNAVAILABLE: f"Couldn't reach a phone, so nothing was done: {summary}.",
+        }[decision]
+        self.async_log(
+            source="approval", text=summary, ok=decision is Decision.APPROVED and not error, note=decision
+        )
+        if error or decision is Decision.EXPIRED:
+            await self.approvals.async_tell(self.options.get(CONF_APPROVAL_DEVICES) or [], text)
+        if satellite_id and (state := self.hass.states.get(satellite_id)) and state.state == "idle":
+            try:
+                await self.hass.services.async_call(
+                    "assist_satellite",
+                    "announce",
+                    {"entity_id": satellite_id, "message": text, "preannounce": False},
+                    blocking=True,
+                )
+            except HomeAssistantError as err:
+                _LOGGER.debug("Couldn't announce an approval result: %s", err)
+
     async def async_export(self) -> ExportResult:
         """Export approved entries and surface failures as a repair issue."""
         async with self._export_lock:
@@ -360,7 +517,9 @@ class Learner:
         else:
             return
         if self.store.async_mark_stale(
-            lambda e: bool(ids & set(e.get("entities") or [])), reason
+            # A general rule isn't about the entity it was learned with.
+            lambda e: not e.get("general") and bool(ids & set(e.get("entities") or [])),
+            reason,
         ):
             self._schedule_export()
 

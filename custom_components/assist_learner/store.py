@@ -15,7 +15,8 @@ from .const import (
     STATUS_PROPOSED,
     STATUS_REJECTED,
 )
-from .eligibility import Evaluation
+from .eligibility import Evaluation, compute_key
+from .generalize import Rule
 
 STORAGE_VERSION = 2
 STORAGE_MINOR_VERSION = 2
@@ -96,7 +97,20 @@ class _VersionedStore(Store[dict[str, Any]]):
 
 
 def _empty() -> dict[str, Any]:
-    return {"entries": {}, "rejected_keys": [], "last_eligible": None, "captured_total": 0}
+    return {
+        "entries": {},
+        "rejected_keys": [],
+        "last_eligible": None,
+        "captured_total": 0,
+        "aliases": {},
+        "history": [],
+        "daily": {},
+    }
+
+
+# How much usage is kept.
+MAX_HISTORY = 300
+MAX_DAYS = 90
 
 
 class LearnerStore:
@@ -193,6 +207,82 @@ class LearnerStore:
         self.data["last_eligible"] = entry["id"]
         self.async_schedule_save()
         return entry
+
+    @callback
+    def async_add_rule(self, rule: Rule, language: str, area_id: str | None) -> dict[str, Any]:
+        """Store a rule the user approved by voice."""
+        now = dt_util.utcnow().isoformat()
+        entry = {
+            "id": uuid.uuid4().hex[:12],
+            "key": compute_key(rule.sentence, rule.calls, rule.room_relative),
+            "status": STATUS_APPROVED,
+            "enabled": True,
+            "origin": "voice",
+            "count": 1,
+            "created": now,
+            "updated": now,
+            "sentence": rule.sentence,
+            "text": rule.text,
+            "raw_text": rule.text,
+            "sample": rule.sample,
+            "calls": rule.calls,
+            "entities": rule.entities,
+            "domain": rule.domain,
+            "general": rule.general,
+            "expect": rule.expect,
+            "room_relative": rule.room_relative,
+            "replay_only": rule.replay_only,
+            "replay_only_reason": None,
+            "language": language,
+            "area_id": area_id,
+            "agent_id": None,
+            "stale": False,
+            "stale_reason": None,
+            "export_hash": None,
+            "export_error": None,
+            "user_sentence": False,
+        }
+        self.entries[entry["id"]] = entry
+        self.data["captured_total"] += 1
+        self.async_schedule_save()
+        return entry
+
+    @callback
+    def async_set_enabled(self, entry_id: str, enabled: bool) -> bool:
+        """Turn an approved rule on or off without deleting it."""
+        entry = self.get(entry_id)
+        if entry is None or entry["status"] != STATUS_APPROVED:
+            return False
+        entry["enabled"] = enabled
+        entry["updated"] = dt_util.utcnow().isoformat()
+        self.async_schedule_save()
+        return True
+
+    @callback
+    def async_log(self, **event: Any) -> None:
+        """Remember how one request was handled. `source` is what the counters use."""
+        now = dt_util.now()
+        history = self.data["history"]
+        history.append({"at": now.isoformat(), **event})
+        del history[:-MAX_HISTORY]
+        daily = self.data["daily"]
+        day = daily.setdefault(now.date().isoformat(), {})
+        day[event["source"]] = day.get(event["source"], 0) + 1
+        if not event.get("ok", True):
+            day["failed"] = day.get("failed", 0) + 1
+        for old in sorted(daily)[:-MAX_DAYS]:
+            del daily[old]
+        if (rule := self.get(event.get("rule") or "")) is not None:
+            rule["uses"] = rule.get("uses", 0) + 1
+            rule["last_used"] = now.isoformat()
+        self.async_schedule_save()
+
+    @callback
+    def async_clear_history(self) -> None:
+        """Forget what was said and the counters. Rules stay."""
+        self.data["history"] = []
+        self.data["daily"] = {}
+        self.async_schedule_save()
 
     @callback
     def async_propose(self, entry_id: str) -> bool:

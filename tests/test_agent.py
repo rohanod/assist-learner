@@ -458,3 +458,13 @@ async def test_script_that_unlocks_needs_approval(home: Home) -> None:
     await home.say("I would like a cosy evening", new=True)
     assert home.lights
     assert len(home.unlock) == 1
+
+
+async def test_unknown_light_is_not_called_off(home: Home) -> None:
+    """After a restart a light may not have reported yet, and nobody knows if it's off."""
+    from custom_components.assist_learner.adjust import plan_adjustment
+
+    home.hass.states.async_set("light.piano_lamp", "unknown")
+    data, why = plan_adjustment(home.hass.states.get("light.piano_lamp"), "warmer")
+    assert data is None
+    assert why == "hasn't reported its state yet"

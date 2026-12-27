@@ -116,7 +116,8 @@ async def test_usage_is_counted(taught: Home, hass: HomeAssistant) -> None:
     assert _rule(taught, "warmer")["uses"] == 1
     assert data["history"][0]["source"] == "rule"
     day = next(iter(data["daily"].values()))
-    assert day["rule"] == 1 and day["ai"] == 1 and day["clarified"] == 1
+    # The misheard name was asked about without AI.
+    assert day == {"rule": 1, "clarified": 1}
     taught.learner.async_clear_history()
     assert not snapshot(hass)["history"]
     assert len(taught.rules) == 2

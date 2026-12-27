@@ -478,26 +478,43 @@ async def test_vague_or_partial_requests_teach_nothing(home: Home) -> None:  # n
     assert "remember" not in speech
 
 
-async def test_answer_to_the_ai_goes_to_the_ai(home: Home) -> None:  # noqa: F811
-    """When the AI asks which lamp, the answer completes the first request."""
-    home.ai_does(reply="I don't know that lamp. Did you mean a different one?")
-    await home.say("Make the gallery lamp warmer")
-    home.ai_does((ADJUST, {"name": "Piano Lamp", "adjustment": "warmer"}), reply="Done.")
-    speech = await home.say("no, the piano lamp")
+async def test_ai_gives_up_on_a_name(home: Home) -> None:  # noqa: F811
+    """If the AI doesn't know the lamp, the user is asked which one it is."""
+    home.ai_does(reply="I couldn't find any lights named gallery.")
+    speech = await home.say("Make the gallery lights warmer")
+    assert speech == "I don't know “gallery lights”. Which light did you mean?"
+    speech = await home.say("the piano lamp")
     assert home.lights == [{"entity_id": "light.piano_lamp", "color_temp_kelvin": 3500}]
-    assert speech == "Done. Should I save “gallery lamp” as another name for it?"
+    assert "Should I save “gallery lights” as another name for it?" in speech
     assert "make any light warmer" in await home.say("yes")
     await home.say("yes")
     calls = home.ai.calls
-    await home.say("make the gallery lamp warmer", new=True)
-    assert home.ai.calls == calls
-    assert home.lights[-1]["entity_id"] == "light.piano_lamp"
+    await home.say("make the gallery lights warmer", new=True)
+    assert home.ai.calls == calls and len(home.lights) == 2
+
+
+async def test_other_things_are_not_taken_for_lights(home: Home) -> None:  # noqa: F811
+    """Heating can get warmer too, and a correction out of nowhere switches nothing."""
+    home.ai_does(reply="There is no heating here.")
+    assert await home.say("make the heating warmer") == "There is no heating here."
+    home.ai_does(reply="What about it?")
+    await home.say("no, the piano lamp", new=True)
+    assert not home.lights
+
+
+async def test_answer_to_the_ai_goes_to_the_ai(home: Home) -> None:  # noqa: F811
+    """When the AI asks something else, the answer completes the first request."""
+    home.ai_does(reply="How much warmer should it be, and which lamp do you mean?")
+    await home.say("Could the gallery lamp glow warmer")
+    home.ai_does((ADJUST, {"name": "Piano Lamp", "adjustment": "warmer"}), reply="Done.")
+    await home.say("the piano lamp, a little")
+    assert home.lights == [{"entity_id": "light.piano_lamp", "color_temp_kelvin": 3500}]
 
 
 async def test_new_request_instead_of_answering_the_ai(home: Home) -> None:  # noqa: F811
     """A command is a command, also right after the AI's question."""
     home.ai_does(reply="Which lamp do you mean?")
-    await home.say("Make the gallery lamp warmer")
+    await home.say("Something in here is gloomy")
     calls = home.ai.calls
     await home.say("turn off the piano lamp")
     assert home.ai.calls == calls

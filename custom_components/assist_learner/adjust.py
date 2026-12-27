@@ -35,8 +35,11 @@ def plan_adjustment(
     """Return (light.turn_on data, None), or (None, why nothing can change)."""
     if state.state == "unavailable":
         return None, "isn't responding"
-    if state.state != "on":
+    if state.state == "off":
         return None, "is off"
+    if state.state != "on":
+        # Right after a restart, for example.
+        return None, "hasn't reported its state yet"
     attributes = state.attributes
     modes = {str(mode) for mode in attributes.get("supported_color_modes") or ()}
 

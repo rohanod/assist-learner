@@ -43,6 +43,11 @@ _NOT_A_NAME = re.compile(
     r"\b(and|or|at|after|before|when|if|until|in|on|off|for|by|every|tomorrow|tonight|except|but|not|"
     r"minutes?|hours?|seconds?|\d+)\b"
 )
+_ADJUSTMENT = re.compile(r"\b(warmer|cooler|brighter|dimmer)\b")
+_NOT_A_LIGHT = re.compile(
+    r"\b(heating|heater|thermostat|radiator|ac|air|aircon|fan|fans|tv|speaker|speakers|screen|"
+    r"room|house|water|floor)\b"
+)
 PENDING_SECONDS = 120
 AI_TIMEOUT = 45
 MAX_ASKS = 2
@@ -196,13 +201,14 @@ class LocalFirstAgent(ConversationEntity):
 
             # "The piano lamp" answers the AI's question. On its own it would match a
             # built-in sentence that turns the lamp on.
-            for_ai = ai_asked and not is_new_request(rest or turn.text)
+            correction = reply == NO and bool(rest)
+            for_ai = (ai_asked or correction) and not is_new_request(rest or turn.text)
             if for_ai:
-                turn.text = user_input.text
+                turn.text = strip_wake_word(user_input.text)
             elif result := await self._async_local(key, turn, user_input, chat_log, started):
                 return result
             return await self._async_ai(
-                key, turn, user_input, chat_log, started, asked_about if for_ai else None
+                key, turn, user_input, chat_log, started, asked_about if ai_asked and for_ai else None
             )
         finally:
             turn.closed = True
@@ -243,40 +249,62 @@ class LocalFirstAgent(ConversationEntity):
     async def _async_near_miss(
         self, key: _Key, turn: Turn, user_input: ConversationInput, chat_log: ChatLog
     ) -> ConversationResult | None:
-        """Ask about a known command with an unknown name. Works without any AI."""
-        results = await async_recognize(self.hass, user_input)
-        if not results or results[0].intent.name in READ_ONLY_INTENTS:
+        """Ask about a known command with a slightly wrong name. Works without any AI."""
+        if (unknown := await self._async_unknown_name(turn)) is None:
             return None
-        result = results[0]
-        unmatched = result.unmatched_entities
-        phrase = getattr(unmatched.get("name"), "text", None)
-        # A learned rule's "only lights" also shows up here, as a missing domain.
-        if set(unmatched) - {"domain"} != {"name"} or not isinstance(phrase, str):
+        clarify, phrase = unknown
+        clarify.entity_id = tg.nearest(self.hass, phrase, clarify.domains)
+        if clarify.entity_id is None:
             return None
-        phrase = " ".join(
-            word for word in normalize_text(phrase).split() if word not in ("the", "my", "a")
-        )
-        slots = {
-            name: entity.value
-            for name, entity in result.entities.items()
-            if name not in ("name", "assist_learner_entry")
-        }
-        rule = self._learner.store.get((result.intent_metadata or {}).get(METADATA_KEY) or "")
-        domains = (
-            {rule["domain"]}
-            if rule and rule.get("domain")
-            else self._domains(result.intent.name, slots.get("domain"), result)
-        )
-        # "The piano lamp at midnight" is more than a name.
-        if not phrase or not domains or len(phrase.split()) > 4 or _NOT_A_NAME.search(phrase):
-            return None
-        # "Kitchen lights blue" isn't a name that was misheard, but a request for the AI.
-        if tg.says_more_than_a_name(self.hass, phrase):
-            return None
-        if (entity_id := tg.nearest(self.hass, phrase, domains)) is None:
-            return None
-        clarify = Clarify(result.intent.name, slots, domains, entity_id=entity_id)
         return self._ask_target(key, turn, chat_log, clarify, phrase)
+
+    async def _async_unknown_name(self, turn: Turn) -> tuple[Clarify, str] | None:
+        """Return a command that is clear except for its device, and what that was called."""
+        results = await async_recognize(self.hass, self._input(turn, turn.text))
+        result = results[0] if results else None
+        name = getattr(result.unmatched_entities.get("name"), "text", None) if result else None
+        # A learned rule's "only lights" also shows up here, as a missing domain.
+        if (
+            result
+            and isinstance(name, str)
+            and set(result.unmatched_entities) - {"domain"} == {"name"}
+            and result.intent.name not in READ_ONLY_INTENTS
+        ):
+            slots = {
+                key: entity.value
+                for key, entity in result.entities.items()
+                if key not in ("name", "assist_learner_entry")
+            }
+            metadata = result.intent_metadata or {}
+            rule = self._learner.store.get(metadata.get(METADATA_KEY) or "")
+            domains = (
+                {rule["domain"]}
+                if rule and rule.get("domain")
+                else self._domains(result.intent.name, slots.get("domain"), result)
+            )
+            clarify = Clarify(result.intent.name, slots, domains)
+        elif (word := _ADJUSTMENT.search(normalize_text(turn.text))) and (
+            name := tg.spoken_name(turn.text)
+        ):
+            # No built-in sentence covers these, so nothing local recognizes them at first.
+            if _NOT_A_LIGHT.search(name):
+                return None
+            clarify = Clarify(INTENT_ADJUST_LIGHT, {"adjustment": word[1]}, {"light"})
+        else:
+            return None
+        phrase = " ".join(w for w in normalize_text(name).split() if w not in ("the", "my", "a"))
+        # "The piano lamp at midnight" is more than a name, and "kitchen lights blue" isn't
+        # a name that was misheard but a request for the AI.
+        if (
+            not phrase
+            or not clarify.domains
+            or len(phrase.split()) > 4
+            or _NOT_A_NAME.search(phrase)
+            or tg.says_more_than_a_name(self.hass, phrase)
+        ):
+            return None
+        found, area = tg.find_named(self.hass, phrase, clarify.domains)
+        return None if found or area else (clarify, phrase)
 
     def _domains(self, intent_type: str, slot: Any, result: Any) -> set[str]:
         """What kinds of entities a half-matched command is about."""
@@ -356,6 +384,13 @@ class LocalFirstAgent(ConversationEntity):
             self._log_ai(turn, started, ok=True, note="asked")
             phrase = None if asked_about else tg.spoken_name(turn.text)
             return self._ask_target(key, turn, chat_log, turn.question, phrase)
+        if not turn.actions and not turn.notice and asked_about is None:
+            # Many models give up on a name they don't know. The user can still say which.
+            if unknown := await self._async_unknown_name(turn):
+                clarify, phrase = unknown
+                self._log_ai(turn, started, ok=True, note="asked")
+                lead = f"I don't know “{phrase}”. "
+                return self._ask_target(key, turn, chat_log, clarify, phrase, lead=lead)
         if turn.notice:
             self._log_ai(turn, started, ok=False, note="approval")
             return self._say(turn, chat_log, turn.notice, error=True)

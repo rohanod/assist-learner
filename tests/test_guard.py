@@ -139,7 +139,7 @@ async def test_refuses_while_the_entry_is_not_loaded(home: Home) -> None:  # noq
 
 
 async def test_what_counts_as_sensitive(home: Home) -> None:  # noqa: F811
-    """Names and wrappers are looked through, and lights stay lights."""
+    """The type decides, never the name, and wrappers are looked through."""
     hass = home.hass
 
     def why(target: str, name: str, /, **attributes) -> str | None:
@@ -149,11 +149,12 @@ async def test_what_counts_as_sensitive(home: Home) -> None:  # noqa: F811
     assert why("cover.garage_door", "Garage Door")
     assert why("cover.left", "Left", device_class="gate")
     assert why("group.exits", "Exits", entity_id=["light.piano_lamp", "lock.front_door"])
-    assert why("switch.oven", "Kitchen Oven")
+    assert why("cover.mystery", "Living Room"), "an unknown type could be a garage door"
+    assert why("switch.lamp_plug", "Lamp", device_class="outlet") == "it is a plug"
     assert not why("cover.bedroom", "Door Blind", device_class="blind")
-    assert not why("switch.garage_light", "Garage Light")
-    assert not why("script_x.wake", "Wake-up alarm")
-    assert not why("switch.fan_plug", "Bedroom Fan")
+    for entity_id in ("switch.garage_lock", "input_boolean.oven", "scene.printer", "button.gate"):
+        assert not why(entity_id, "Garage Door Lock Oven Printer Security")
+    assert not why("switch.shown_as_switch", "3D Printer Plug", device_class="switch")
 
     assert await async_setup_component(
         hass,

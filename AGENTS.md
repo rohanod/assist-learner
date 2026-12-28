@@ -11,6 +11,9 @@ Home Assistant custom integration in Python 3.14, plus two plain JavaScript file
 - `guard.py` protects real locks. Any change to it, `approval.py` or `sensitive.py` needs a test in `tests/test_guard.py`. When something can't be read or checked, refuse.
 - Every action must go through an intent handler or an LLM tool, never straight to `hass.services`, or the guard doesn't see it.
 
+- Never add, change or delete learned commands or other names in a real home, not even through a test. They come only from the user's own yes. Test saving with the fake agent in `tests/`. On a live instance, use only **Try a sentence**, which runs and saves nothing.
+- What needs approval depends on the entity type (domain and device class), never on words in a name.
+
 ## Tests
 
 ```bash

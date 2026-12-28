@@ -21,25 +21,15 @@ from .normalize import normalize_text
 SENSITIVE_DOMAINS = frozenset(
     {"alarm_control_panel", "camera", "lock", "siren", "valve", "water_heater"}
 )
-SENSITIVE_COVER_CLASSES = frozenset({"door", "garage", "gate"})
+# A plug can power anything. "Show as: Switch" in the entity settings exempts one.
+SENSITIVE_SWITCH_CLASSES = frozenset({"outlet"})
 # Actions that can do anything, so what they do can't be shown before approval.
 OPAQUE_ACTION_DOMAINS = frozenset(
     {"command_line", "hassio", "mqtt", "pyscript", "python_script", "rest_command", "shell_command"}
 )
 _OPAQUE_ACTIONS = frozenset({"homeassistant.restart", "homeassistant.stop", "event.fire"})
-# Whole words in the name of a generic control. Plain "alarm" is left out on
-# purpose: wake-up alarms are ordinary.
-_SENSITIVE_WORDS = frozenset(
-    {
-        "boiler", "burglar", "camera", "door", "doors", "furnace", "garage", "gate", "heater",
-        "hob", "iron", "kettle", "lock", "locks", "oven", "printer", "security", "siren", "stove",
-        "unlock",
-    }
-)
-# "Garage light" is a light, whatever drives it.
-_HARMLESS_WORDS = frozenset({"fan", "lamp", "lamps", "light", "lighting", "lights"})
 _HARMLESS_COVER_CLASSES = frozenset({"awning", "blind", "curtain", "shade", "shutter", "window"})
-# Domains that only stand in for something else, so their name is the best clue.
+# Domains whose actions can reach any kind of entity.
 _GENERIC_DOMAINS = frozenset(
     {"automation", "button", "input_boolean", "input_button", "scene", "script", "switch"}
 )
@@ -86,18 +76,14 @@ def _entity_reason(
 
     state = hass.states.get(entity_id)
     attributes: Mapping[str, Any] = state.attributes if state else {}
-    if domain == "cover" and attributes.get("device_class") in SENSITIVE_COVER_CLASSES:
-        return f"it is a {attributes['device_class']}"
-    named = domain in _GENERIC_DOMAINS or (
-        domain == "cover" and attributes.get("device_class") not in _HARMLESS_COVER_CLASSES
-    )
-    if named:
-        words = set(normalize_text(state.name if state else "").split())
-        words |= set(split_entity_id(entity_id)[1].split("_"))
-        if not words & _HARMLESS_WORDS and (found := sorted(words & _SENSITIVE_WORDS)):
-            return f"its name mentions {found[0]}"
-        if domain in ("switch", "button") and _on_sensitive_device(hass, entity_id):
-            return "it belongs to a security device"
+    device_class = attributes.get("device_class")
+    if domain == "cover" and device_class not in _HARMLESS_COVER_CLASSES:
+        # Without a type it could be a garage door.
+        return f"it is a {device_class}" if device_class else "it is a cover of unknown type"
+    if domain == "switch" and device_class in SENSITIVE_SWITCH_CLASSES:
+        return "it is a plug"
+    if domain in ("switch", "button") and _on_sensitive_device(hass, entity_id):
+        return "it belongs to a security device"
 
     members = attributes.get("entity_id")
     if isinstance(members, (list, tuple, set)):

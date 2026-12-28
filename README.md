@@ -30,12 +30,15 @@ Saved commands are Home Assistant sentences in `config/custom_sentences/<languag
 
 ### Sensitive actions
 
-Locks, alarm panels, cameras, sirens, valves, water heaters, and garage doors, gates and doors only run after someone taps **Approve** on a chosen phone or its mirrored watch notification within 30 seconds. So do switches, scripts, scenes, groups, helpers, template entities and automations that lead to one of these, or whose actions can't be read. The phone shows the exact action and device. Voice can cancel a request but never approve one.
+Locks, alarm panels, cameras, sirens, valves, water heaters, plugs, and every cover that isn't a blind, curtain, shade, shutter, awning or window only run after someone taps **Approve** on a chosen phone or its mirrored watch notification within 30 seconds. So do switches, scripts, scenes, groups, helpers, template entities and automations that lead to one of these, or whose actions can't be read. The phone shows the exact action and device. Voice can cancel a request but never approve one.
 
 This holds for every Assist pipeline, AI agent, sentence trigger and custom intent, not only for Local-first Assist. While the integration is loading or has failed to load, these actions are refused. Sensitive actions are never learned.
 
+The entity's type decides, never its name. A plug is a switch whose device class is outlet. To exempt one, set **Show as** to **Switch** in its settings.
+
 What it can't cover:
 
+- A lock, garage door or appliance that shows up as an ordinary switch, button or helper. Add it to **Other entities that need approval**.
 - Dashboards, the app, and automations that aren't started by Assist. They keep their own rules.
 - The first moments of a Home Assistant start, before this integration is set up.
 - A helper that starts a sensitive automation through a chain it can't follow. Add such entities to **Other entities that need approval**.

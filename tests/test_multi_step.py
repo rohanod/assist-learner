@@ -16,6 +16,11 @@ from .test_agent import _ask_unlock  # noqa: F401
         ("Pause the tv, then dim the lamp", ["Pause the tv", "dim the lamp"]),
         ("movie time", []),
         ("the lamp and the fan", []),
+        ("don't turn off the fan and the lamp", []),
+        ("turn off everything except the fan and the lamp", []),
+        ("turn off the fan and play Simon and Garfunkel", []),
+        ("close the blind and the shade to 20%", ["close the blind to 20%", "close the shade to 20%"]),
+        ("turn off the fan and set the lamp to 20%", ["turn off the fan", "set the lamp to 20%"]),
     ],
 )
 def test_split(text: str, parts: list[str]) -> None:
@@ -124,3 +129,70 @@ async def test_lock_in_several_steps_still_waits(home: Home) -> None:  # noqa: F
     assert len(home.house.turn_off_calls) == 2 and len(home.unlock) == 1
     await home.tap(home.button("DENY", push=-1))
     assert not home.rules
+
+
+@pytest.mark.parametrize("both", ["", " and the bedside lamp"])
+async def test_dont_is_not_a_command(home: Home, both: str) -> None:  # noqa: F811
+    """"Don't turn off" never turns anything off."""
+    home.ai_does(reply="Okay, I won't.")
+    await home.say(f"don't turn off the piano lamp{both}")
+    assert not home.house.turn_off_calls
+    assert home.ai.calls == 1
+
+
+async def test_same_name_in_two_rooms(home: Home) -> None:  # noqa: F811
+    """A shared name goes to the AI in a combination, and works in a plan."""
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(home.hass)
+    registry.async_update_entity("light.piano_lamp", name="Lamp")
+    registry.async_update_entity("light.bedside_lamp", name="Lamp")
+    await home.hass.async_block_till_done()
+    home.ai_does(reply="Which one?")
+    await home.say("turn off the lamp and the kitchen ceiling")
+    assert not home.house.turn_off_calls
+
+    home.ai_does(
+        ("intent__HassTurnOff", {"name": "Lamp", "area": "Kitchen"}),
+        ("intent__HassTurnOff", {"name": "Bedroom Lamp"}),
+    )
+    assert "Lamp (Kitchen)" in await home.say("movie time", new=True)
+    assert "2 steps" in await home.say("yes")
+    assert len(home.house.turn_off_calls) == 2
+
+
+async def test_waiting_lock_is_mentioned_with_a_plan(home: Home) -> None:  # noqa: F811
+    """The question about the lamps doesn't hide that the phone is asking too."""
+    home.ai_does(
+        ("intent__HassTurnOff", {"name": "Front Door", "domain": ["lock"]}),
+        ("intent__HassTurnOff", {"name": "Piano Lamp"}),
+        ("intent__HassTurnOff", {"name": "Bedside Lamp"}),
+    )
+    speech = await home.say("good night and unlock the front door")
+    assert "Approve it on your phone" in speech and "Should I do that?" in speech
+    speech = await home.say("yes")
+    assert "remember" not in speech
+    assert len(home.house.turn_off_calls) == 2 and not home.unlock
+    await home.tap(home.button("DENY"))
+
+
+async def test_plan_is_honest_about_failures(home: Home) -> None:  # noqa: F811
+    """A step that fails is said, and the phrase isn't offered."""
+    home.hass.states.async_set("light.bedside_lamp", "off", {"friendly_name": "Bedside Lamp"})
+    home.ai_does(
+        ("intent__HassTurnOff", {"name": "Piano Lamp"}),
+        (ADJUST, {"name": "Bedside Lamp", "adjustment": "dimmer"}),
+    )
+    await home.say("movie time")
+    assert await home.say("yes") == "Only part of that worked."
+
+
+@pytest.mark.parametrize("text", ["please stop", "sleepy time in here"])
+async def test_phrases_that_must_not_be_saved(home: Home, text: str) -> None:  # noqa: F811
+    """A stop word and "here" can't stand for fixed steps."""
+    home.ai_does(
+        ("intent__HassTurnOff", {"name": "Piano Lamp"}),
+        ("intent__HassTurnOff", {"name": "Bedside Lamp"}),
+    )
+    await home.say(text)
+    assert "remember" not in await home.say("yes")

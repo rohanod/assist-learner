@@ -767,8 +767,8 @@ class Guard:
         devices = self.policy.devices() if self.policy else []
         if self.waiting:
             text = (
-                f"I'm still waiting for approval to {_lower(self._waiting_for)}. "
-                "Nothing else was done."
+                f"I didn't {_lower(summary)}, because I'm still waiting for approval to "
+                f"{_lower(self._waiting_for)}. Ask again after that."
             )
         elif not self.approvals.async_available(devices):
             text = (

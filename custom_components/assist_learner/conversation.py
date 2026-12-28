@@ -262,6 +262,13 @@ class LocalFirstAgent(ConversationEntity):
 
         Otherwise the AI gets all of it, so nothing is done half.
         """
+        said = normalize_text(turn.text)
+        names = [n for s in tg.exposed_states(self.hass) for n in tg.entity_names(self.hass, s.entity_id)]
+        names += [area.name for area in ar.async_get(self.hass).async_list_areas()]
+        if any(
+            " and " in f" {normalize_text(name)} " and contains_phrase(said, name) for name in names
+        ):
+            return []  # The "and" is part of a name.
         found: list[str] = []
         for options in split_request(turn.text):
             for text in options:
@@ -284,7 +291,8 @@ class LocalFirstAgent(ConversationEntity):
             (h for h in intent.async_get(self.hass) if h.intent_type == result.intent.name), None
         )
         if not isinstance(handler, intent.DynamicServiceIntentHandler):
-            return result.intent.name not in READ_ONLY_INTENTS
+            # After a timer, "then" means when it's finished.
+            return result.intent.name not in {*READ_ONLY_INTENTS, "HassStartTimer"}
         said = normalize_text(text)
         if not slots.get("name") and not (
             slots.get("area") and contains_phrase(said, str(slots["area"]))
@@ -292,7 +300,11 @@ class LocalFirstAgent(ConversationEntity):
             return False
         domains = slots.get("domain") or handler.required_domains or ()
         domains = {domains} if isinstance(domains, str) else set(domains)
-        return bool(tg.preview(self.hass, slots, domains))
+        targets = tg.preview(self.hass, slots, domains)
+        # Without a room, one name for two devices could mean either.
+        return bool(targets) and not (
+            slots.get("name") and not slots.get("area") and len(targets) > 1
+        )
 
     async def _async_run_parts(
         self,
@@ -467,7 +479,12 @@ class LocalFirstAgent(ConversationEntity):
             turn.more = len(turn.guesses) > 1
             phrase = None if asked_about else tg.spoken_name(turn.text)
             return self._ask_target(
-                key, turn, chat_log, (unclear or turn.guesses)[0], phrase
+                key,
+                turn,
+                chat_log,
+                (unclear or turn.guesses)[0],
+                phrase,
+                lead=f"{turn.notice} " if turn.notice else "",
             )
         if not turn.actions and not turn.notice and asked_about is None:
             # Many models give up on a name they don't know. The user can still say which.
@@ -555,7 +572,7 @@ class LocalFirstAgent(ConversationEntity):
     def _ask_plan(self, key: _Key, turn: Turn, chat_log: ChatLog) -> ConversationResult:
         """Read out what the AI wants to do and ask once for all of it."""
         steps = [describe(self.hass, g.intent_type, g.slots, g.ids) for g in turn.guesses]
-        lead = "Part of that is done. " if turn.acted else ""
+        lead = f"{turn.notice} " if turn.notice else "Part of that is done. " if turn.acted else ""
         listed = "; ".join(step[:1].lower() + step[1:] for step in steps)
         return self._ask(
             key,
@@ -575,27 +592,41 @@ class LocalFirstAgent(ConversationEntity):
         problems = 0
         for step in pending.steps:
             turn.confirmed = frozenset(step.ids)
+            if (
+                len(step.ids) == 1
+                and step.slots.get("name")
+                and not step.slots.get("area")
+                and tg.shares_name(self.hass, step.ids[0])
+                and (area := tg.entity_area(self.hass, step.ids[0]))
+            ):
+                step.slots["area"] = area.name
             turn.notice = None
             response = await self._async_dispatch(turn, step, step.slots, original.text)
             self._note_call(chat_log, step.intent_type, step.slots, response)
             if turn.notice:
                 notices.append(turn.notice)
-            elif response is None or response.response_type is intent.IntentResponseType.ERROR:
+            elif (
+                response is None
+                or response.response_type is intent.IntentResponseType.ERROR
+                or response.failed_results
+            ):
                 problems += 1
         self._learner.async_log(
             source="clarified", text=original.text, ok=not problems, ms=self._since(started)
         )
-        if problems == len(pending.steps):
+        if problems == len(pending.steps) and not turn.acted:
             return self._say(turn, chat_log, "Sorry, none of that worked.", error=True)
         speech = "Done." if not problems else "Only part of that worked."
         if notices:
-            speech = " ".join(["Done with the rest." if turn.acted else "", *notices]).strip()
+            rest = "Only part of the rest worked." if problems else "Done with the rest."
+            speech = " ".join([rest if turn.acted or problems else "", *notices]).strip()
         offer = Offer()
         turn.actions = [*original.actions, *turn.actions]
         if (
             not problems
             and not notices
             and not original.sensitive
+            and not original.notice
             and all(action.status == "done" for action in turn.actions)
         ):
             offer = await self._async_offer_new(turn, original.text, confirmed=True)

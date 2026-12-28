@@ -22,7 +22,8 @@ _NEW_REQUEST = re.compile(
     r"stop|start|open|close|lock|unlock|tell|what|what's|when|where|who|why|how|is|are|do|does|"
     r"add|remind|cancel|run|activate|raise|lower|increase|decrease|put|show|call|skip|resume)\b"
 )
-_NO = re.compile(r"^(?:no|nope|nah|not that one|not that|wrong one|wrong|not now|neither|none(?: of them)?|nothing|don't)\b(?: (?:thanks|thank you))?")
+# "Don't" alone is a no. "Don't turn off the lamp" is a request of its own.
+_NO = re.compile(r"^(?:no|nope|nah|not that one|not that|wrong one|wrong|not now|neither|none(?: of them)?|nothing|don't$)\b(?: (?:thanks|thank you))?")
 _CANCEL = re.compile(
     r"^(?:no )?(?:cancel(?: (?:that|it))?|never ?mind|forget (?:it|that|about it)|stop(?: it)?|leave it|don't bother)$"
 )

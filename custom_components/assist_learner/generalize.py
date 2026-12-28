@@ -96,6 +96,8 @@ def build_rules(
     # Politeness is optional in the result, so it doesn't belong in the wording.
     text = _POLITE.sub("", check_utterance(text, min_words)).strip()
     entities = sorted({entity for action in actions for entity in action.entities})
+    if not_learnable(text, min_words):
+        return []  # "Please stop" is still "stop".
     if not text or not entities or any(action.status != "done" for action in actions):
         return []
 
@@ -233,6 +235,9 @@ def _replay_rules(
     """Keep several actions, or a script with values, exactly as they were."""
     if any(is_number(token) for token in text.split()) or not all(a.tool_name for a in actions):
         return []
+    if any(not action.entities for action in actions):
+        # A timer, for example, has no target to check when this is said again.
+        return []
     here = tg.request_area(hass, device_id, satellite_id)
     calls: list[dict[str, Any]] = []
     spoken_rooms = relative_rooms = 0
@@ -256,6 +261,8 @@ def _replay_rules(
     if relative_rooms and (spoken_rooms or relative_rooms != len(calls)):
         # Replaying fills in one room for every step, which would be wrong here.
         return []
+    if _HERE.search(text) and not relative_rooms:
+        return []  # In another room it would still change this one.
     return [
         Rule(
             sentence=text,

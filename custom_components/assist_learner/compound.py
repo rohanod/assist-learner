@@ -14,6 +14,16 @@ _TAIL = re.compile(
 MAX_PARTS = 6
 
 
+def _shared_tail(later: list[str]) -> str:
+    """The end that following parts share with this one, up to the next verb."""
+    for part in later:
+        if _VERB.match(part):
+            return ""
+        if match := _TAIL.search(part):
+            return match[1]
+    return ""
+
+
 def split_request(text: str) -> list[list[str]]:
     """Return the possible wordings of each part, or nothing for a single command.
 
@@ -24,19 +34,24 @@ def split_request(text: str) -> list[list[str]]:
     parts = [part.strip(" .!") for part in _SPLIT.split(text.strip(" .!?")) if part.strip(" .!")]
     if not 1 < len(parts) <= MAX_PARTS:
         return []
+    if re.search(r"\b(?:don't|do not|never|except|but|without|unless|leave|keep)\b", text, re.I):
+        return []
     wordings: list[list[str]] = []
     verb = ""
     for index, part in enumerate(parts):
         options = [part]
         if match := _VERB.match(part):
             verb = match[1]
-        elif verb:
+        elif verb and verb.lower() != "play":  # "Simon and Garfunkel" is one artist.
             options = [f"{verb} {part}"]
         else:
             return []
         if not _TAIL.search(part):
-            tail = next((m[1] for later in parts[index + 1 :] if (m := _TAIL.search(later))), None)
-            if tail:
+            tail = _shared_tail(parts[index + 1 :])
+            if tail and tail[-1:].isdigit() or tail.endswith(("%", "percent", "degrees")):
+                # "Close the blind and the shade to 20%" must not close the first one fully.
+                options = [f"{options[0]} {tail}"]
+            elif tail:
                 options.append(f"{options[0]} {tail}")
         wordings.append(options)
     return wordings

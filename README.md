@@ -28,6 +28,11 @@ Saved commands are Home Assistant sentences in `config/custom_sentences/<languag
 1. Add the integration, open its options, and choose the AI agent and the phones that may approve sensitive actions.
 2. In **Settings > Voice assistants**, create an assistant with **Local-first Assist** as its conversation agent. Leave **Prefer handling commands locally** off, because the agent does that itself.
 
+### Several things at once
+
+- **Commands you already have combine freely.** “Turn off the fan and make the piano lamp warmer” runs without AI when each part works on its own. If any part doesn't, the AI gets the whole request and nothing runs before that. New parts are offered as separate commands, so they combine with others later.
+- **A phrase can stand for several steps.** For something like “movie time”, the AI suggests the steps, Assist reads them out and does them after a yes, and then offers to remember the phrase for exactly those steps.
+
 ### Sensitive actions
 
 Locks, alarm panels, cameras, sirens, valves, water heaters, plugs, and every cover that isn't a blind, curtain, shade, shutter, awning or window only run after someone taps **Approve** on a chosen phone or its mirrored watch notification within 30 seconds. So do switches, scripts, scenes, groups, helpers, template entities and automations that lead to one of these, or whose actions can't be read. The phone shows the exact action and device. Voice can cancel a request but never approve one.

@@ -28,13 +28,14 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import targets as tg
 from .adjust import INTENT_ADJUST_LIGHT
 from .aliases import alias_problem
+from .compound import split_request
 from .const import DOMAIN, METADATA_KEY
 from .context_adapter import async_recognize
 from .dialogue import CANCEL, NO, YES, is_new_request, parse_reply, strip_wake_word
 from .generalize import Rule, build_rules, opposite, readable
-from .guard import READ_ONLY_INTENTS, Clarify, Turn, current_turn, inside_action
+from .guard import READ_ONLY_INTENTS, Clarify, Turn, current_turn, describe, inside_action, running_tool
 from .learner import Learner
-from .normalize import normalize_text
+from .normalize import contains_phrase, normalize_text
 from .sensitive import sensitive_reason
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,8 +54,9 @@ AI_TIMEOUT = 45
 MAX_ASKS = 2
 
 _AI_PROMPT = (
-    "When the user asks for an action, call the matching tool once and keep the answer to one "
-    "short sentence. For warmer, cooler, brighter or dimmer always use "
+    "When the user asks for actions, call the matching tool once for each and keep the answer to "
+    "one short sentence. A phrase such as “movie time” or “good night” can stand for several "
+    "actions: call a tool for each device you would change, by its exact name. For warmer, cooler, brighter or dimmer always use "
     f"{DOMAIN}__{INTENT_ADJUST_LIGHT} and never work out an absolute value. If the user names a "
     "device or room you don't know, don't ask which one they mean. Call the tool with the most "
     "similar one you do know: nothing happens until the system has checked it with the user. If a tool says nothing was done, say so and "
@@ -68,17 +70,20 @@ class Offer:
 
     alias: tuple[str, str] | None = None  # (entity id, new name)
     rules: list[Rule] = field(default_factory=list)
+    # Further commands from the same request, asked about one after another.
+    later: list[list[Rule]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class Pending:
     """One question that is waiting for an answer."""
 
-    kind: Literal["suggest", "which", "alias", "rule"]
+    kind: Literal["suggest", "which", "plan", "alias", "rule"]
     turn: Turn
     expires: float
     clarify: Clarify | None = None
     phrase: str | None = None
+    steps: list[Clarify] = field(default_factory=list)
     tried: set[str] = field(default_factory=set)
     asks: int = 0
     offer: Offer = field(default_factory=Offer)
@@ -230,6 +235,11 @@ class LocalFirstAgent(ConversationEntity):
         response = await conversation.async_handle_intents(
             self.hass, user_input, chat_log, intent_filter=note_rule
         )
+        speech: str | None = None
+        if response is None and not turn.acted and (parts := await self._async_parts(turn)):
+            response, speech = await self._async_run_parts(
+                turn, parts, user_input, chat_log, note_rule
+            )
         if response is None and turn.acted:
             # Something ran without a usable answer. Asking an AI could run it again.
             response = intent.IntentResponse(language=turn.language)
@@ -243,8 +253,77 @@ class LocalFirstAgent(ConversationEntity):
                 ok=ok,
                 ms=self._since(started),
             )
-            return self._finish(turn, chat_log, response, turn.notice or _speech(response) or "Done.")
+            speech = speech or turn.notice or _speech(response) or "Done."
+            return self._finish(turn, chat_log, response, speech)
         return await self._async_near_miss(key, turn, user_input, chat_log)
+
+    async def _async_parts(self, turn: Turn) -> list[str]:
+        """Split a request, if every part of it already works on its own.
+
+        Otherwise the AI gets all of it, so nothing is done half.
+        """
+        found: list[str] = []
+        for options in split_request(turn.text):
+            for text in options:
+                results = await async_recognize(self.hass, self._input(turn, text), strict=True)
+                if results and self._stands_alone(results[0], text):
+                    found.append(text)
+                    break
+            else:
+                return []
+        return found
+
+    def _stands_alone(self, result: Any, text: str) -> bool:
+        """Whether a part says itself what it is about, and that exists.
+
+        In "turn off the lights and the fan in the bedroom", the first part would
+        otherwise mean other lights than the user did.
+        """
+        slots = {name: entity.value for name, entity in result.entities.items()}
+        handler = next(
+            (h for h in intent.async_get(self.hass) if h.intent_type == result.intent.name), None
+        )
+        if not isinstance(handler, intent.DynamicServiceIntentHandler):
+            return result.intent.name not in READ_ONLY_INTENTS
+        said = normalize_text(text)
+        if not slots.get("name") and not (
+            slots.get("area") and contains_phrase(said, str(slots["area"]))
+        ):
+            return False
+        domains = slots.get("domain") or handler.required_domains or ()
+        domains = {domains} if isinstance(domains, str) else set(domains)
+        return bool(tg.preview(self.hass, slots, domains))
+
+    async def _async_run_parts(
+        self,
+        turn: Turn,
+        parts: list[str],
+        user_input: ConversationInput,
+        chat_log: ChatLog,
+        note_rule: Any,
+    ) -> tuple[intent.IntentResponse, str]:
+        """Run each part in order and put the answers together."""
+        said: list[str] = []
+        failed = False
+        for part in parts:
+            turn.notice = None
+            response = await conversation.async_handle_intents(
+                self.hass,
+                dataclasses.replace(user_input, text=part),
+                chat_log,
+                intent_filter=note_rule,
+            )
+            if response is None:
+                failed = True
+                said.append(f"I couldn't do “{part}”")
+                continue
+            failed |= response.response_type is intent.IntentResponseType.ERROR
+            said.append((turn.notice or _speech(response) or "Done").rstrip(". "))
+        combined = intent.IntentResponse(language=turn.language)
+        speech = f"{'. '.join(dict.fromkeys(said))}."
+        if failed:
+            combined.async_set_error(intent.IntentResponseErrorCode.FAILED_TO_HANDLE, speech)
+        return combined, speech
 
     async def _async_near_miss(
         self, key: _Key, turn: Turn, user_input: ConversationInput, chat_log: ChatLog
@@ -380,10 +459,16 @@ class LocalFirstAgent(ConversationEntity):
             problem = _speech(result.response) or "error"
 
         # What the guard decided counts, whatever the AI made of it.
-        if turn.question is not None:
+        if turn.guesses:
             self._log_ai(turn, started, ok=True, note="asked")
+            unclear = [g for g in turn.guesses if not g.entity_id and not g.area_id]
+            if len(turn.guesses) > 1 and not unclear:
+                return self._ask_plan(key, turn, chat_log)
+            turn.more = len(turn.guesses) > 1
             phrase = None if asked_about else tg.spoken_name(turn.text)
-            return self._ask_target(key, turn, chat_log, turn.question, phrase)
+            return self._ask_target(
+                key, turn, chat_log, (unclear or turn.guesses)[0], phrase
+            )
         if not turn.actions and not turn.notice and asked_about is None:
             # Many models give up on a name they don't know. The user can still say which.
             if unknown := await self._async_unknown_name(turn):
@@ -409,7 +494,7 @@ class LocalFirstAgent(ConversationEntity):
         offer = Offer()
         if succeeded and turn.actions and not turn.sensitive:
             if asked_about is None:
-                offer.rules = await self._async_new_rules(turn, turn.text)
+                offer = await self._async_offer_new(turn, turn.text)
             elif not asked_about.actions:
                 offer = await self._async_offer_corrected(turn, asked_about.text)
         if not speech:
@@ -464,6 +549,121 @@ class LocalFirstAgent(ConversationEntity):
                 "right now. Saved commands still work."
             )
         return self._say(turn, chat_log, text, error=True)
+
+    # -- several steps ------------------------------------------------------
+
+    def _ask_plan(self, key: _Key, turn: Turn, chat_log: ChatLog) -> ConversationResult:
+        """Read out what the AI wants to do and ask once for all of it."""
+        steps = [describe(self.hass, g.intent_type, g.slots, g.ids) for g in turn.guesses]
+        lead = "Part of that is done. " if turn.acted else ""
+        listed = "; ".join(step[:1].lower() + step[1:] for step in steps)
+        return self._ask(
+            key,
+            chat_log,
+            Pending("plan", turn, 0, steps=list(turn.guesses)),
+            f"{lead}I would {listed}. Should I do that?",
+        )
+
+    async def _async_run_plan(
+        self, key: _Key, pending: Pending, turn: Turn, chat_log: ChatLog
+    ) -> ConversationResult:
+        """Run the steps the user agreed to, each once and only on what was read out."""
+        original = pending.turn
+        started = time.monotonic()
+        turn.phase = "confirmed"
+        notices: list[str] = []
+        problems = 0
+        for step in pending.steps:
+            turn.confirmed = frozenset(step.ids)
+            turn.notice = None
+            response = await self._async_dispatch(turn, step, step.slots, original.text)
+            self._note_call(chat_log, step.intent_type, step.slots, response)
+            if turn.notice:
+                notices.append(turn.notice)
+            elif response is None or response.response_type is intent.IntentResponseType.ERROR:
+                problems += 1
+        self._learner.async_log(
+            source="clarified", text=original.text, ok=not problems, ms=self._since(started)
+        )
+        if problems == len(pending.steps):
+            return self._say(turn, chat_log, "Sorry, none of that worked.", error=True)
+        speech = "Done." if not problems else "Only part of that worked."
+        if notices:
+            speech = " ".join(["Done with the rest." if turn.acted else "", *notices]).strip()
+        offer = Offer()
+        turn.actions = [*original.actions, *turn.actions]
+        if (
+            not problems
+            and not notices
+            and not original.sensitive
+            and all(action.status == "done" for action in turn.actions)
+        ):
+            offer = await self._async_offer_new(turn, original.text, confirmed=True)
+        return self._offer(key, turn, chat_log, speech, offer)
+
+    async def _async_dispatch(
+        self, turn: Turn, clarify: Clarify, slots: dict[str, Any], text: str
+    ) -> intent.IntentResponse | None:
+        """Run a confirmed step through the guard. None means it failed."""
+        token = running_tool.set(clarify.tool_name)
+        try:
+            return await intent.async_handle(
+                self.hass,
+                DOMAIN,
+                clarify.intent_type,
+                {name: {"value": value} for name, value in slots.items()},
+                text,
+                turn.context,
+                turn.language,
+                assistant=conversation.DOMAIN,
+                device_id=turn.device_id,
+                satellite_id=turn.satellite_id,
+                conversation_agent_id=self.entity_id,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning("Couldn't run a confirmed command: %s", err)
+            return None
+        finally:
+            running_tool.reset(token)
+
+    async def _async_offer_new(self, turn: Turn, text: str, confirmed: bool = False) -> Offer:
+        """Offer to remember a request, in parts if those are commands of their own."""
+        if len(turn.actions) > 1 and (sets := await self._async_part_rules(turn, text)) is not None:
+            return Offer(rules=sets[0], later=sets[1:]) if sets else Offer()
+        return Offer(rules=await self._async_new_rules(turn, text, confirmed=confirmed))
+
+    async def _async_part_rules(self, turn: Turn, text: str) -> list[list[Rule]] | None:
+        """Rules for the parts that need AI so far. None if the request doesn't split up.
+
+        Two commands that each work can be combined with any other, which is worth
+        more than one rule for exactly this pair.
+        """
+        parts = split_request(text)
+        if len(parts) != len(turn.actions):
+            return None
+        sets: list[list[Rule]] = []
+        for options, action in zip(parts, turn.actions, strict=True):
+            for option in options:
+                said = normalize_text(option)
+                area = action.slots.get("area")
+                if not (
+                    all(tg.is_mentioned(self.hass, e, said) for e in action.entities)
+                    or (area and not action.slots.get("name") and contains_phrase(said, area))
+                ):
+                    continue
+                if await self._async_known(turn, option):
+                    break
+                rules = build_rules(
+                    self.hass, option, [action], turn.device_id, turn.satellite_id
+                )
+                if rules:
+                    if rules[0].sentence not in {known[0].sentence for known in sets}:
+                        if self._may_offer(rules):
+                            sets.append(rules)
+                    break
+            else:
+                return None
+        return sets
 
     # -- asking which target was meant --------------------------------------
 
@@ -527,6 +727,13 @@ class LocalFirstAgent(ConversationEntity):
         reply, rest = parse_reply(turn.text)
         if pending.kind in ("alias", "rule"):
             return await self._async_consent(key, pending, turn, chat_log, reply, rest)
+
+        if pending.kind == "plan":
+            if reply == YES and not rest:
+                return await self._async_run_plan(key, pending, turn, chat_log)
+            if reply in (NO, CANCEL) and not rest:
+                return self._say(turn, chat_log, "OK, I didn't do that.")
+            return None
 
         clarify = pending.clarify
         assert clarify is not None
@@ -600,23 +807,7 @@ class LocalFirstAgent(ConversationEntity):
             ids = {s.entity_id for s in tg.preview(self.hass, slots, clarify.domains)}
         turn.phase, turn.confirmed = "confirmed", frozenset(ids)
         started = time.monotonic()
-        response: intent.IntentResponse | None = None
-        try:
-            response = await intent.async_handle(
-                self.hass,
-                DOMAIN,
-                clarify.intent_type,
-                {name: {"value": value} for name, value in slots.items()},
-                original.text,
-                turn.context,
-                turn.language,
-                assistant=conversation.DOMAIN,
-                device_id=turn.device_id,
-                satellite_id=turn.satellite_id,
-                conversation_agent_id=self.entity_id,
-            )
-        except HomeAssistantError as err:
-            _LOGGER.warning("Couldn't run a clarified command: %s", err)
+        response = await self._async_dispatch(turn, clarify, slots, original.text)
         self._note_call(chat_log, clarify.intent_type, slots, response)
 
         target = self._the(self._target_name(clarify) or "it")
@@ -684,14 +875,20 @@ class LocalFirstAgent(ConversationEntity):
             agent_id=self.entity_id,
         )
 
-    async def _async_new_rules(self, turn: Turn, text: str) -> list[Rule]:
-        rules = build_rules(self.hass, text, turn.actions, turn.device_id, turn.satellite_id)
-        if (
-            not rules
-            or f"rule:{rules[-1].text}" in self._declined
-            or self._learner.is_sensitive(rules[-1].entities)
-            or await self._async_known(turn, rules[-1].text)
-        ):
+    def _may_offer(self, rules: list[Rule]) -> bool:
+        return bool(
+            rules
+            and f"rule:{rules[-1].text}" not in self._declined
+            and not self._learner.is_sensitive(rules[-1].entities)
+        )
+
+    async def _async_new_rules(
+        self, turn: Turn, text: str, *, confirmed: bool = False
+    ) -> list[Rule]:
+        rules = build_rules(
+            self.hass, text, turn.actions, turn.device_id, turn.satellite_id, confirmed
+        )
+        if not self._may_offer(rules) or await self._async_known(turn, rules[-1].text):
             return []
         return rules
 
@@ -704,7 +901,9 @@ class LocalFirstAgent(ConversationEntity):
         offer: Offer,
         response: intent.IntentResponse | None = None,
     ) -> ConversationResult:
-        """Say what happened and ask one thing. The other question waits its turn."""
+        """Say what happened and ask one thing. The other questions wait their turn."""
+        if not offer.alias and not offer.rules and offer.later:
+            offer.rules = offer.later.pop(0)
         if offer.alias:
             question = f"Should I save “{offer.alias[1]}” as another name for it?"
             kind = "alias"
@@ -713,7 +912,8 @@ class LocalFirstAgent(ConversationEntity):
             text = readable(rule.sentence, rule.domain)
             other = opposite(rule)
             both = f" and “{readable(other.sentence, other.domain)}”" if other else ""
-            question = f"Should I remember “{text}”{both}, so it works without AI?"
+            steps = f" for these {len(rule.calls)} steps" if len(rule.calls) > 1 else ""
+            question = f"Should I remember “{text}”{both}{steps}, so it works without AI?"
             kind = "rule"
         else:
             return self._finish(turn, chat_log, response, speech)
@@ -751,17 +951,16 @@ class LocalFirstAgent(ConversationEntity):
 
         if reply == NO:
             self._declined.add(f"rule:{offer.rules[-1].text}")
-            return self._say(turn, chat_log, "OK, I won't remember it.")
+            offer.rules = []
+            return self._offer(key, pending.turn, chat_log, "OK, I won't remember it.", offer)
         saved = await self._learner.async_save_rule(offer.rules, self._input(pending.turn, ""))
+        offer.rules = []
         if saved is None:
-            return self._say(
-                turn,
-                chat_log,
-                "I couldn't make that work reliably without AI, so I didn't save it.",
-                error=True,
-            )
-        wide = readable(saved.sentence, saved.domain)
-        return self._say(turn, chat_log, f"Saved. “{wide}” now works without AI.")
+            said = "I couldn't make that work reliably without AI, so I didn't save it."
+        else:
+            wide = readable(saved.sentence, saved.domain)
+            said = f"Saved. “{wide}” now works without AI."
+        return self._offer(key, pending.turn, chat_log, said, offer)
 
     # -- answering ----------------------------------------------------------
 

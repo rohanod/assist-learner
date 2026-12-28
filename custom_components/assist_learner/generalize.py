@@ -18,6 +18,7 @@ from .adjust import INTENT_ADJUST_LIGHT
 from .eligibility import RANGE_SLOTS
 from .normalize import (
     NormalizationError,
+    MIN_WORDS,
     check_utterance,
     contains_phrase,
     is_number,
@@ -57,10 +58,10 @@ class Rule:
     expect: dict[str, str] = field(default_factory=dict)
 
 
-def not_learnable(text: str) -> str | None:
+def not_learnable(text: str, min_words: int = MIN_WORDS) -> str | None:
     """Why a wording can't stand on its own, or None."""
     try:
-        text = check_utterance(text)
+        text = check_utterance(text, min_words)
     except NormalizationError as err:
         return str(err)
     if _FOLLOW_UP.search(text) or _PRONOUN.search(_HERE.sub("", text)):
@@ -82,18 +83,26 @@ def build_rules(
     actions: list[Any],
     device_id: str | None,
     satellite_id: str | None,
+    confirmed: bool = False,
 ) -> list[Rule]:
-    """Return the possible rules for a finished request, widest first."""
-    if not actions or not_learnable(text):
+    """Return the possible rules for a finished request, widest first.
+
+    `confirmed` means the user was read every step, so rooms that weren't said are fine.
+    """
+    # A phrase for several steps is a name for them, and names are short: "movie time".
+    min_words = 1 if len(actions) > 1 else MIN_WORDS
+    if not actions or not_learnable(text, min_words):
         return []
     # Politeness is optional in the result, so it doesn't belong in the wording.
-    text = _POLITE.sub("", check_utterance(text)).strip()
+    text = _POLITE.sub("", check_utterance(text, min_words)).strip()
     entities = sorted({entity for action in actions for entity in action.entities})
     if not text or not entities or any(action.status != "done" for action in actions):
         return []
 
     if len(actions) > 1 or actions[0].intent_type.startswith("script__"):
-        return _replay_rules(hass, text, actions, entities, device_id, satellite_id)
+        return _replay_rules(
+            hass, text, actions, entities, device_id, satellite_id, confirmed
+        )
 
     action = actions[0]
     if is_relative(text) and action.intent_type != INTENT_ADJUST_LIGHT:
@@ -219,6 +228,7 @@ def _replay_rules(
     entities: list[str],
     device_id: str | None,
     satellite_id: str | None,
+    confirmed: bool,
 ) -> list[Rule]:
     """Keep several actions, or a script with values, exactly as they were."""
     if any(is_number(token) for token in text.split()) or not all(a.tool_name for a in actions):
@@ -232,7 +242,7 @@ def _replay_rules(
             calls.append({"name": action.tool_name, "args": args})
             continue
         slots = dict(action.slots)
-        if room := slots.get("area"):
+        if (room := slots.get("area")) and not confirmed:
             area = next(iter(intent.find_areas(room, ar.async_get(hass))), None)
             if area and any(contains_phrase(text, n) for n in (area.name, *area.aliases)):
                 spoken_rooms += 1

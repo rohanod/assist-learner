@@ -46,15 +46,15 @@ def normalize_text(raw: str) -> str:
     return " ".join(text.split())
 
 
-def check_utterance(raw: str) -> str:
+def check_utterance(raw: str, min_words: int = MIN_WORDS) -> str:
     """Return the normalized utterance, or raise if it can't be learned."""
     if any(char in TEMPLATE_CHARS for char in raw):
         raise NormalizationError("utterance contains sentence-template characters")
     text = normalize_text(raw)
     if text in STOP_PHRASES:
         raise NormalizationError("utterance is a stop phrase")
-    if len(text.split()) < MIN_WORDS:
-        raise NormalizationError(f"utterance has fewer than {MIN_WORDS} words")
+    if len(text.split()) < min_words:
+        raise NormalizationError(f"utterance has fewer than {min_words} words")
     return text
 
 

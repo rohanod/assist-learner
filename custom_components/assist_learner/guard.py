@@ -72,6 +72,9 @@ class Clarify:
     # What to suggest. None when nothing fits well enough to name.
     entity_id: str | None = None
     area_id: str | None = None
+    # What the AI's call would have reached, and the tool it used.
+    ids: list[str] = field(default_factory=list)
+    tool_name: str | None = None
 
 
 @dataclass(slots=True)
@@ -88,11 +91,11 @@ class Turn:
     phase: str = "local"
     confirmed: frozenset[str] | None = None
     actions: list[Action] = field(default_factory=list)
-    question: Clarify | None = None
+    guesses: list[Clarify] = field(default_factory=list)
     # Set when an approval was requested or refused. Replaces the AI's wording.
     notice: str | None = None
     sensitive: bool = False
-    # Another guess was dropped, because only one can be asked about.
+    # Another guess was dropped, because it couldn't be asked about together.
     more: bool = False
     # The AI's question that this request answers with a yes.
     asked: str = ""
@@ -116,7 +119,7 @@ _CALL_ACTION = "homeassistant__call_action"
 _TARGET_SLOTS = frozenset({"name", "area", "floor", "domain", "device_class"})
 
 current_turn: ContextVar[Turn | None] = ContextVar("assist_learner_turn", default=None)
-_tool_name: ContextVar[str | None] = ContextVar("assist_learner_tool", default=None)
+running_tool: ContextVar[str | None] = ContextVar("assist_learner_tool", default=None)
 _raw_slots: ContextVar[dict[str, Any] | None] = ContextVar("assist_learner_slots", default=None)
 
 # Set while an action runs. A script or saved command may start further ones, which
@@ -160,6 +163,7 @@ def describe(hass: HomeAssistant, intent_type: str, slots: dict[str, Any], ids: 
         verb = _VERBS.get((domain, intent_type)) or {
             "HassTurnOn": "Turn on",
             "HassTurnOff": "Turn off",
+            "HassLightSet": "Set",
             "HassMediaUnpause": "Resume",
             "HassMediaPause": "Pause",
             "HassMediaNext": "Skip to the next track on",
@@ -170,7 +174,11 @@ def describe(hass: HomeAssistant, intent_type: str, slots: dict[str, Any], ids: 
             verb = re.sub(r"(?<!^)(?=[A-Z])", " ", words).capitalize()
         name = tg.entity_name(hass, entity_id)
         area = tg.entity_area(hass, entity_id)
-        parts.append(f"{verb} {name}" + (f" ({area.name})" if area else ""))
+        where = f"{name} ({area.name})" if area else name
+        if intent_type == INTENT_ADJUST_LIGHT:
+            parts.append(f"Make {where} {slots.get('adjustment')}")
+        else:
+            parts.append(f"{verb} {where}")
     if not parts:
         parts = [re.sub(r"(?<!^)(?=[A-Z])", " ", intent_type.removeprefix("Hass")).capitalize()]
     # Without resolved devices, what was said is the only clue to the target.
@@ -178,7 +186,7 @@ def describe(hass: HomeAssistant, intent_type: str, slots: dict[str, Any], ids: 
     extra = ", ".join(
         f"{key} {value}"
         for key, value in slots.items()
-        if key not in hidden and value not in (None, "")
+        if key not in hidden and key != "adjustment" and value not in (None, "")
     )
     return "; ".join(parts) + (f" ({extra})" if extra else "")
 
@@ -426,7 +434,7 @@ class Guard:
         call = tool.async_call
 
         async def async_call(hass, tool_input, llm_context):
-            token = _tool_name.set(tool.name)
+            token = running_tool.set(tool.name)
             try:
                 if isinstance(tool, llm.ActionTool):
                     return await self._async_script(tool, call, tool_input, llm_context)
@@ -453,7 +461,7 @@ class Guard:
                 action.status = "done"
                 return result
             finally:
-                _tool_name.reset(token)
+                running_tool.reset(token)
 
         tool.async_call = async_call
 
@@ -597,7 +605,7 @@ class Guard:
 
         action = Action(
             intent_obj.intent_type,
-            _tool_name.get(),
+            running_tool.get(),
             slots,
             [state.entity_id for state in states],
             "unknown",
@@ -652,7 +660,13 @@ class Guard:
         # A "yes" to the AI's own question also means what that question named.
         text = f"{text} {normalize_text(turn.asked)}" if turn.asked else text
 
-        guess = Clarify(intent_obj.intent_type, slots, {state.domain for state in states})
+        guess = Clarify(
+            intent_obj.intent_type,
+            slots,
+            {state.domain for state in states},
+            ids=sorted(state.entity_id for state in states),
+            tool_name=running_tool.get(),
+        )
         here = tg.request_area(self._hass, turn.device_id, turn.satellite_id)
         everything = bool(set(text.split()) & _EVERYTHING)
         named = slots.get("name")
@@ -686,14 +700,12 @@ class Guard:
                 return None
             guess.entity_id = states[0].entity_id
 
-        if turn.question is not None:
-            turn.more = True
-        if turn.question is None:
-            turn.question = guess
+        if guess not in turn.guesses:
+            turn.guesses.append(guess)
         return _refuse(
             intent_obj,
-            "Nothing was done. The user is being asked which target they meant. "
-            "Don't call another tool for this and don't ask yourself.",
+            "Not done yet. The user is asked to confirm this first. If the request has other "
+            "steps, call their tools too. Then stop, and don't ask anything yourself.",
         )
 
     # -- holding ------------------------------------------------------------

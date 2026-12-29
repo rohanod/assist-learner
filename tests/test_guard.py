@@ -128,6 +128,42 @@ async def test_admin_tool_is_held(home: Home) -> None:  # noqa: F811
     assert home.lights
 
 
+async def test_only_assist_asks_the_phone(home: Home) -> None:  # noqa: F811
+    """An app on the MCP server runs directly. The same tools from any assistant don't."""
+    from homeassistant.helpers.llm import LLMContext, ToolInput, async_get_api
+
+    owner = await home.hass.auth.async_create_user("Owner", group_ids=["system-admin"])
+    publish = async_mock_service(home.hass, "mqtt", "publish")
+    unlock = ToolInput("intent__HassTurnOff", {"name": "Front Door", "domain": ["lock"]})
+    call = ToolInput(
+        "homeassistant__call_action",
+        {"action": "mqtt.publish", "data": {"topic": "some/topic", "payload": "x"}},
+    )
+    apis = [api.id for api in llm.async_get_apis(home.hass)]
+
+    async def use(platform: str) -> None:
+        context = LLMContext(platform, Context(user_id=owner.id), "en", "conversation", None)
+        assist = await async_get_api(home.hass, "assist", context)
+        name = next(t.name for t in assist.tools if t.name.endswith("HassTurnOff"))
+        await assist.async_call_tool(ToolInput(name, unlock.tool_args))
+        if "homeassistant" in apis:
+            admin = await async_get_api(home.hass, "homeassistant", context)
+            if call.tool_name in [tool.name for tool in admin.tools]:
+                await admin.async_call_tool(call)
+        await home.hass.async_block_till_done()
+
+    await use("google_generative_ai_conversation")
+    assert not home.unlock and not publish and home.pushes
+    await home.tap(home.button("DENY"))
+    home.pushes.clear()
+    await use("mcp_server")
+    assert len(home.unlock) == 1 and not home.pushes
+
+    # An app that talks to an assistant is using Assist again.
+    assert "Approve it" in await _builtin(home.hass, "unlock the front door")
+    assert len(home.unlock) == 1
+
+
 async def test_refuses_while_the_entry_is_not_loaded(home: Home) -> None:  # noqa: F811
     """A reload or a failed setup must not open a gap."""
     assert await home.hass.config_entries.async_unload(home.entry.entry_id)

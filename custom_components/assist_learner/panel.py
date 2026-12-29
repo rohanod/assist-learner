@@ -1,6 +1,7 @@
 """The sidebar panel: what was learned, how it is used, and a way to try a sentence."""
 
 from collections import Counter
+from dataclasses import replace
 import hashlib
 import logging
 from pathlib import Path
@@ -28,7 +29,9 @@ from .const import (
     SIGNAL_UPDATED,
     STATUS_APPROVED,
 )
+from .compound import async_known_parts
 from .context_adapter import async_recognize
+from .dialogue import strip_wake_word
 from .generalize import readable
 from .guard import READ_ONLY_INTENTS
 from .learner import Learner
@@ -398,10 +401,24 @@ async def async_test(
             if match.intent_sentence is not None
         ]
         return {"outcome": "trigger", "approval": sentence_reason(hass, sentences, extra)}
+    request = replace(request, text=strip_wake_word(text))
     found = await async_recognize(hass, request, strict=True)
-    if not found:
-        return {"outcome": "ai"}
-    result = found[0]
+    if found and (outcome := _would_do(hass, learner, found[0], extra)):
+        return outcome
+    # The whole sentence comes first, then its parts, as in a real request.
+    parts = [
+        {"text": part, **outcome}
+        for part, result in await async_known_parts(hass, request)
+        if (outcome := _would_do(hass, learner, result, extra))
+    ]
+    return {"outcome": "parts", "parts": parts} if parts else {"outcome": "ai"}
+
+
+@callback
+def _would_do(
+    hass: HomeAssistant, learner: Learner | None, result: Any, extra: Any
+) -> dict[str, Any] | None:
+    """Explain what a match would do, or None if Assist would pass the sentence on."""
     metadata = result.intent_metadata or {}
     slots = {name: entity.value for name, entity in result.entities.items()}
     rule = learner.store.get(metadata.get(METADATA_KEY) or "") if learner else None
@@ -428,7 +445,7 @@ async def async_test(
         entity_ids = [s.entity_id for s in tg.preview(hass, slots, domains)]
         if not entity_ids and isinstance(handler, intent.DynamicServiceIntentHandler):
             # Without a device to act on, Assist passes the sentence on.
-            return {"outcome": "ai"}
+            return None
     outcome["targets"] = [
         {
             "entity_id": entity_id,

@@ -28,7 +28,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import targets as tg
 from .adjust import INTENT_ADJUST_LIGHT
 from .aliases import alias_problem
-from .compound import split_request
+from .compound import async_known_parts, split_request
 from .const import DOMAIN, METADATA_KEY
 from .context_adapter import async_recognize
 from .dialogue import CANCEL, NO, YES, is_new_request, parse_reply, strip_wake_word
@@ -236,9 +236,11 @@ class LocalFirstAgent(ConversationEntity):
             self.hass, user_input, chat_log, intent_filter=note_rule
         )
         speech: str | None = None
-        if response is None and not turn.acted and (parts := await self._async_parts(turn)):
+        if response is None and not turn.acted and (
+            parts := await async_known_parts(self.hass, self._input(turn, turn.text))
+        ):
             response, speech = await self._async_run_parts(
-                turn, parts, user_input, chat_log, note_rule
+                turn, [text for text, _ in parts], user_input, chat_log, note_rule
             )
         if response is None and turn.acted:
             # Something ran without a usable answer. Asking an AI could run it again.
@@ -256,55 +258,6 @@ class LocalFirstAgent(ConversationEntity):
             speech = speech or turn.notice or _speech(response) or "Done."
             return self._finish(turn, chat_log, response, speech)
         return await self._async_near_miss(key, turn, user_input, chat_log)
-
-    async def _async_parts(self, turn: Turn) -> list[str]:
-        """Split a request, if every part of it already works on its own.
-
-        Otherwise the AI gets all of it, so nothing is done half.
-        """
-        said = normalize_text(turn.text)
-        names = [n for s in tg.exposed_states(self.hass) for n in tg.entity_names(self.hass, s.entity_id)]
-        names += [area.name for area in ar.async_get(self.hass).async_list_areas()]
-        if any(
-            " and " in f" {normalize_text(name)} " and contains_phrase(said, name) for name in names
-        ):
-            return []  # The "and" is part of a name.
-        found: list[str] = []
-        for options in split_request(turn.text):
-            for text in options:
-                results = await async_recognize(self.hass, self._input(turn, text), strict=True)
-                if results and self._stands_alone(results[0], text):
-                    found.append(text)
-                    break
-            else:
-                return []
-        return found
-
-    def _stands_alone(self, result: Any, text: str) -> bool:
-        """Whether a part says itself what it is about, and that exists.
-
-        In "turn off the lights and the fan in the bedroom", the first part would
-        otherwise mean other lights than the user did.
-        """
-        slots = {name: entity.value for name, entity in result.entities.items()}
-        handler = next(
-            (h for h in intent.async_get(self.hass) if h.intent_type == result.intent.name), None
-        )
-        if not isinstance(handler, intent.DynamicServiceIntentHandler):
-            # After a timer, "then" means when it's finished.
-            return result.intent.name not in {*READ_ONLY_INTENTS, "HassStartTimer"}
-        said = normalize_text(text)
-        if not slots.get("name") and not (
-            slots.get("area") and contains_phrase(said, str(slots["area"]))
-        ):
-            return False
-        domains = slots.get("domain") or handler.required_domains or ()
-        domains = {domains} if isinstance(domains, str) else set(domains)
-        targets = tg.preview(self.hass, slots, domains)
-        # Without a room, one name for two devices could mean either.
-        return bool(targets) and not (
-            slots.get("name") and not slots.get("area") and len(targets) > 1
-        )
 
     async def _async_run_parts(
         self,

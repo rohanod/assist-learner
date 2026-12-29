@@ -46,6 +46,31 @@ async def test_test_box_never_runs_anything(taught: Home) -> None:
     assert not taught.pushes
 
 
+async def test_test_box_understands_combined_commands(taught: Home) -> None:
+    """The preview says the same as the agent does, and still runs nothing."""
+    lights, calls = len(taught.lights), taught.ai.calls
+    text = "make the bedside lamp cooler and unlock the front door"
+    result = await _would(taught, text)
+    assert result["outcome"] == "parts"
+    first, second = result["parts"]
+    assert (first["text"], first["outcome"]) == ("make the bedside lamp cooler", "rule")
+    assert first["targets"][0]["approval"] is None
+    assert (second["text"], second["outcome"]) == ("unlock the front door", "builtin")
+    assert second["targets"][0]["approval"] == "it is a lock"
+    shared = await _would(taught, "turn off the piano lamp and the bedside lamp")
+    assert [p["text"] for p in shared["parts"]] == ["turn off the piano lamp", "turn off the bedside lamp"]
+    woken = await _would(taught, "ok nabu, turn off the piano lamp and the bedside lamp")
+    assert woken["outcome"] == "parts"
+    for unclear in (
+        "turn off the piano lamp and frobnicate the toaster",
+        "turn off the lights and the lamp in the bedroom",
+        "don't turn off the piano lamp and the bedside lamp",
+    ):
+        assert (await _would(taught, unclear))["outcome"] == "ai"
+    assert len(taught.lights) == lights and taught.ai.calls == calls
+    assert not taught.house.turn_off_calls and not taught.unlock and not taught.pushes
+
+
 async def test_disabled_and_deleted_rules_stop_matching(taught: Home) -> None:
     """Off means off, and on brings it back."""
     rule = _rule(taught, "warmer")

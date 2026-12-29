@@ -1,6 +1,17 @@
 """Take a request for several things apart into single commands."""
 
+from dataclasses import replace
 import re
+from typing import Any
+
+from homeassistant.components.conversation import ConversationInput
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import area_registry as ar, intent
+
+from . import targets as tg
+from .context_adapter import async_recognize
+from .guard import READ_ONLY_INTENTS
+from .normalize import contains_phrase, normalize_text
 
 _SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?(?:then\s+|also\s+)?|\s(?:and\s+then|and\s+also|and|then)\s)\s*", re.I)
 _VERB = re.compile(
@@ -55,3 +66,53 @@ def split_request(text: str) -> list[list[str]]:
                 options.append(f"{options[0]} {tail}")
         wordings.append(options)
     return wordings
+
+
+async def async_known_parts(
+    hass: HomeAssistant, request: ConversationInput
+) -> list[tuple[str, Any]]:
+    """Split a request, if every part of it already works on its own.
+
+    Otherwise the AI gets all of it, so nothing is done half. Returns the text of each
+    part and what it matched. Nothing runs.
+    """
+    said = normalize_text(request.text)
+    names = [n for s in tg.exposed_states(hass) for n in tg.entity_names(hass, s.entity_id)]
+    names += [area.name for area in ar.async_get(hass).async_list_areas()]
+    if any(
+        " and " in f" {normalize_text(name)} " and contains_phrase(said, name) for name in names
+    ):
+        return []  # The "and" is part of a name.
+    found: list[tuple[str, Any]] = []
+    for options in split_request(request.text):
+        for text in options:
+            results = await async_recognize(hass, replace(request, text=text), strict=True)
+            if results and _stands_alone(hass, results[0], text):
+                found.append((text, results[0]))
+                break
+        else:
+            return []
+    return found
+
+
+def _stands_alone(hass: HomeAssistant, result: Any, text: str) -> bool:
+    """Whether a part says itself what it is about, and that exists.
+
+    In "turn off the lights and the fan in the bedroom", the first part would
+    otherwise mean other lights than the user did.
+    """
+    slots = {name: entity.value for name, entity in result.entities.items()}
+    handler = next((h for h in intent.async_get(hass) if h.intent_type == result.intent.name), None)
+    if not isinstance(handler, intent.DynamicServiceIntentHandler):
+        # After a timer, "then" means when it's finished.
+        return result.intent.name not in {*READ_ONLY_INTENTS, "HassStartTimer"}
+    said = normalize_text(text)
+    if not slots.get("name") and not (
+        slots.get("area") and contains_phrase(said, str(slots["area"]))
+    ):
+        return False
+    domains = slots.get("domain") or handler.required_domains or ()
+    domains = {domains} if isinstance(domains, str) else set(domains)
+    targets = tg.preview(hass, slots, domains)
+    # Without a room, one name for two devices could mean either.
+    return bool(targets) and not (slots.get("name") and not slots.get("area") and len(targets) > 1)

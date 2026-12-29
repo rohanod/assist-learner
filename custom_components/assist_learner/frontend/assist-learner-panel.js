@@ -154,6 +154,8 @@ const STYLES = `
   .plain li { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; }
   .plain li > :first-child { min-width: 0; overflow-wrap: anywhere; }
   .plain li > :last-child { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .parts { display: grid; gap: 20px; margin: 0; padding-inline-start: 24px; }
+  .parts li > .stack { margin-top: 8px; }
   h3 { font-size: 14px; font-weight: 500; }
   .recent { border-top: 1px solid var(--line); }
   .recent li { padding: 10px 16px; border-bottom: 1px solid var(--line); }
@@ -787,6 +789,13 @@ class AssistLearnerPanel extends HTMLElement {
     if (result.outcome === "trigger") {
       return [note("good", "mdi:check-circle", "Starts one of your automations."),
         result.approval && note("warn", "mdi:cellphone-check", `Needs approval on your phone, because ${result.approval}.`)];
+    }
+    if (result.outcome === "parts") {
+      return [
+        note("good", "mdi:check-circle", `Works without AI, as ${result.parts.length} commands one after another.`),
+        h("ol", { class: "parts" }, result.parts.map((part) =>
+          h("li", {}, h("strong", {}, `“${part.text}”`), h("div", { class: "stack" }, this._explain(part))))),
+      ];
     }
     const rule = this._rules.get(result.rule_id);
     const source = { rule: "a saved command", custom: "one of your own custom sentences", builtin: "a built-in sentence" }[result.outcome];

@@ -45,13 +45,14 @@ What it can't cover:
 
 - A lock, garage door or appliance that shows up as an ordinary switch, button or helper. Add it to **Other entities that need approval**.
 - Dashboards, the app, and automations that aren't started by Assist. They keep their own rules.
+- Apps connected to Home Assistant's MCP server. They act directly with the rights of the account they use, also on locks. To limit one, turn on **Read-only** or offer fewer APIs in the MCP server's options. Don't connect Home Assistant to its own MCP server and give that to a voice assistant, because it would then skip the phone too.
 - The first moments of a Home Assistant start, before this integration is set up.
 - A helper that starts a sensitive automation through a chain it can't follow. Add such entities to **Other entities that need approval**.
 - “Requires an unlocked phone” isn't the same as a fresh Face ID check. The Companion app decides that.
 
 ### Learned commands panel
 
-Administrators get a **Learned commands** entry in the sidebar. Search, filter, sort and group commands, change many at once, edit patterns, and turn commands or names off. **Activity** shows how requests were handled and how often AI was needed. **Try a sentence** shows what would happen without doing it.
+Administrators get a **Learned commands** entry in the sidebar. Search, filter, sort and group commands, change many at once, edit patterns, and turn commands or names off. **Activity** shows how requests were handled and how often AI was needed. **Try a sentence** shows what would happen without doing it, also for several commands in one sentence.
 
 ## Learning from other agents
 

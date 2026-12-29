@@ -7,6 +7,8 @@ and agent, not only for ours:
 * a sensitive target is held until a phone approves it;
 * a target the AI guessed is held until the user confirms it;
 * one request never runs the same action twice.
+
+Apps that use Home Assistant's MCP server aren't Assist and are left alone.
 """
 
 import asyncio
@@ -116,6 +118,11 @@ class Turn:
 
 DATA_GUARD: HassKey[Guard] = HassKey("assist_learner_guard")
 _CALL_ACTION = "homeassistant__call_action"
+# Apps connected to Home Assistant's MCP server. They act for a signed-in user and
+# aren't Assist, so they don't ask the phone. Assist sets its own platform, also when an
+# app starts a conversation. Only an assistant that is itself given this server's tools,
+# through the MCP client integration, would get around the phone.
+_MCP_SERVER = "mcp_server"
 _TARGET_SLOTS = frozenset({"name", "area", "floor", "domain", "device_class"})
 
 current_turn: ContextVar[Turn | None] = ContextVar("assist_learner_turn", default=None)
@@ -434,6 +441,8 @@ class Guard:
         call = tool.async_call
 
         async def async_call(hass, tool_input, llm_context):
+            if llm_context.platform == _MCP_SERVER:
+                return await call(hass, tool_input, llm_context)
             token = running_tool.set(tool.name)
             try:
                 if isinstance(tool, llm.ActionTool):
@@ -714,6 +723,8 @@ class Guard:
         self, intent_obj, states, dispatch, rematch, reason
     ) -> intent.IntentResponse | None:
         """Start an approval and return what to say, or None for an ordinary action."""
+        if intent_obj.platform == _MCP_SERVER:
+            return None
         ids = sorted(state.entity_id for state in states)
 
         @callback

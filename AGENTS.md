@@ -8,7 +8,7 @@ Home Assistant custom integration in Python 3.14, plus two plain JavaScript file
 
 - Never put an address, token, transcript, device list or Home Assistant config of a real home in this repository, its history, a commit message or a release note.
 - Keep the domain, stored data and generated sentences compatible. Hand-edited blocks in `custom_sentences/<language>/assist_learner.yaml` stay as they are.
-- `guard.py` protects real locks. Any change to it, `approval.py` or `sensitive.py` needs a test in `tests/test_guard.py`. When something can't be read or checked, refuse.
+- `guard.py` protects real locks. Any change to it, `approval.py` or `sensitive.py` needs a test in `tests/test_guard.py`. When something can't be read or checked, refuse. It covers every Assist pipeline, but not apps on Home Assistant's MCP server (`platform` is `mcp_server`).
 - Every action must go through an intent handler or an LLM tool, never straight to `hass.services`, or the guard doesn't see it.
 
 - Never add, change or delete learned commands or other names in a real home, not even through a test. They come only from the user's own yes. Test saving with the fake agent in `tests/`. On a live instance, use only **Try a sentence**, which runs and saves nothing.
